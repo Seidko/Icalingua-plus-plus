@@ -446,8 +446,29 @@ export default class SQLStorageProvider implements StorageProvider {
 
             // 删除异常的聊天房间
             this.db(`rooms`).whereNull('roomId').delete()
+
+            // PostgreSQL 专用：为 messages.content 建立 pg_trgm GIN 索引，加速前导 %LIKE% 子串搜索
+            if (this.type === 'pg') await this.ensureTrgmSearchIndex()
         } catch (e) {
             this.errorHandle(e)
+        }
+    }
+
+    /** PostgreSQL 专用：为 `messages.content` 建立 pg_trgm GIN 索引，加速 `LIKE '%关键字%'` 子串搜索。
+     *
+     * 幂等（IF NOT EXISTS），可重复执行，新库/旧库都覆盖。依赖服务器端 contrib 模块 pg_trgm：
+     * - PG 13+ 中 `pg_trgm` 是 trusted extension，数据库 owner 即可 `CREATE EXTENSION`；
+     * - 若当前用户无权限或服务器未安装该模块，则静默降级为全表扫描并记录警告，不影响连接。
+     */
+    private async ensureTrgmSearchIndex(): Promise<void> {
+        try {
+            await this.db.raw('CREATE EXTENSION IF NOT EXISTS pg_trgm')
+            await this.db.raw(
+                'CREATE INDEX IF NOT EXISTS messages_content_trgm_idx ' +
+                    'ON messages USING gin (content gin_trgm_ops)',
+            )
+        } catch (e) {
+            console.warn('[SQLStorageProvider] pg_trgm 不可用，消息搜索将退回全表扫描：', e)
         }
     }
 
