@@ -18,13 +18,7 @@ import axios from 'axios'
 import { FakeMessage, FriendInfo, GroupInfo, MemberInfo, FileElem } from 'oicq-icalingua-plus-plus'
 import { getConfig, saveConfigFile } from '../utils/configManager'
 import { createTray, updateTrayIcon } from '../utils/trayManager'
-import {
-    getMainWindow,
-    loadMainWindow,
-    sendDatabaseUpgradeProgress,
-    sendToLoginWindow,
-    showLoginWindow,
-} from '../utils/windowManager'
+import { getMainWindow, loadMainWindow, sendToLoginWindow, showLoginWindow } from '../utils/windowManager'
 import errorHandler from '../utils/errorHandler'
 import getBuildInfo from '../utils/getBuildInfo'
 import ui from '../utils/ui'
@@ -153,18 +147,10 @@ const initStorage = async () => {
     try {
         switch (loginForm.storageType) {
             case 'mdb':
-                storage = new MongoStorageProvider(
-                    loginForm.mdbConnStr,
-                    loginForm.username,
-                    path.join(app.getPath('userData'), 'data'),
-                )
+                storage = new MongoStorageProvider(loginForm.mdbConnStr, loginForm.username)
                 break
             case 'redis':
-                storage = new RedisStorageProvider(
-                    loginForm.rdsHost,
-                    `${loginForm.username}`,
-                    path.join(app.getPath('userData'), 'data'),
-                )
+                storage = new RedisStorageProvider(loginForm.rdsHost, `${loginForm.username}`)
                 break
             case 'sqlite':
                 storage = new SQLStorageProvider(
@@ -181,7 +167,6 @@ const initStorage = async () => {
                     `${loginForm.username}`,
                     'mysql',
                     {
-                        searchDataPath: path.join(app.getPath('userData'), 'data'),
                         host: loginForm.sqlHost,
                         user: loginForm.sqlUsername,
                         password: loginForm.sqlPassword,
@@ -195,7 +180,6 @@ const initStorage = async () => {
                     `${loginForm.username}`,
                     'pg',
                     {
-                        searchDataPath: path.join(app.getPath('userData'), 'data'),
                         host: loginForm.sqlHost,
                         user: loginForm.sqlUsername,
                         password: loginForm.sqlPassword,
@@ -207,10 +191,9 @@ const initStorage = async () => {
             default:
                 break
         }
-        if (storage) {
-            storage.onUpgradeProgress = (progress) => {
-                sendDatabaseUpgradeProgress(progress)
-                if (!progress.active) void updateAppMenu()
+        if (storage instanceof SQLStorageProvider) {
+            storage.onUpgradeProgress = (step, total, message) => {
+                sendToLoginWindow('dbUpgradeProgress', { step, total, message })
             }
         }
         await storage.connect()
@@ -228,8 +211,6 @@ const initStorage = async () => {
 }
 
 const adapter: Adapter = {
-    isMessageSearchIndexReady: () => storage?.isMessageSearchIndexReady?.() === true,
-    validateMessageSearchIndex: () => storage?.validateMessageSearchIndex?.() || Promise.resolve(),
     // ==================== 需要实现的读取方法 ====================
 
     async createBot(form: LoginForm) {
