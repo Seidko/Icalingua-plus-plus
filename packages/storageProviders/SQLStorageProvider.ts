@@ -458,14 +458,29 @@ export default class SQLStorageProvider implements StorageProvider {
      *
      * 幂等（IF NOT EXISTS），可重复执行，新库/旧库都覆盖。依赖服务器端 contrib 模块 pg_trgm：
      * - PG 13+ 中 `pg_trgm` 是 trusted extension，数据库 owner 即可 `CREATE EXTENSION`；
+     * - 必须显式装进 `public` 并限定 `public.gin_trgm_ops`：本应用的 search_path 是
+     *   `[eqq<qid>, public]`，若不指定 SCHEMA，`CREATE EXTENSION` 会默认装进第一个有效
+     *   schema（即当次登录账号的 `eqq<qid>`）。换号登录后该 schema 不在 search_path 里，
+     *   `gin_trgm_ops` 就解析不到，报 `operator class "gin_trgm_ops" does not exist`。
+     *   统一装进 `public` 可跨账号复用，再显式限定操作符类名，不再依赖 search_path 解析。
      * - 若当前用户无权限或服务器未安装该模块，则静默降级为全表扫描并记录警告，不影响连接。
      */
     private async ensureTrgmSearchIndex(): Promise<void> {
         try {
-            await this.db.raw('CREATE EXTENSION IF NOT EXISTS pg_trgm')
+            // 显式装到 public，避免默认装进当次账号的 eqq<qid> schema
+            await this.db.raw('CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public')
+
+            // 兼容历史版本：若扩展之前已被装进其它 schema（例如旧的 eqq<qid>），尝试迁回 public
+            try {
+                await this.db.raw('ALTER EXTENSION pg_trgm SET SCHEMA public')
+            } catch (e) {
+                // 无扩展所有者权限时忽略，继续尝试建索引
+            }
+
+            // 限定 public.gin_trgm_ops，避免依赖 search_path 对 operator class 的解析
             await this.db.raw(
                 'CREATE INDEX IF NOT EXISTS messages_content_trgm_idx ' +
-                    'ON messages USING gin (content gin_trgm_ops)',
+                    'ON messages USING gin (content public.gin_trgm_ops)',
             )
         } catch (e) {
             console.warn('[SQLStorageProvider] pg_trgm 不可用，消息搜索将退回全表扫描：', e)
