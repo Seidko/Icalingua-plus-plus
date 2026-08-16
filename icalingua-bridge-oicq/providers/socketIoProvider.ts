@@ -10,6 +10,7 @@ import registerFileMgrHandler from '../handlers/registerFileMgrHandler'
 import gfsTokenManager from '../utils/gfsTokenManager'
 import fs from 'fs'
 import type oicqAdapter from '../adapters/oicqAdapter'
+import DatabaseUpgradeProgress from '@icalingua/types/DatabaseUpgradeProgress'
 
 type ClientRoles = 'main' | 'fileMgr'
 
@@ -23,6 +24,12 @@ const io = new Server(httpServer, {
 
 const port = config.port || 6789
 const host = config.host || '0.0.0.0'
+let latestDatabaseUpgradeProgress: DatabaseUpgradeProgress = {
+    active: false,
+    step: 0,
+    total: 0,
+    message: '',
+}
 
 export const init = (adapter: typeof oicqAdapter) => {
     console.log('initExpress')
@@ -44,6 +51,7 @@ export const init = (adapter: typeof oicqAdapter) => {
                             console.log('客户端验证成功')
                             socket.emit('authSucceed')
                             socket.join('authed')
+                            socket.emit('dbUpgradeProgress', latestDatabaseUpgradeProgress)
                             registerSocketHandlers(io, socket, adapter)
                             if (adapter.loggedIn) adapter.sendOnlineData()
                             else socket.emit('requestSetup', userConfig.account)
@@ -82,4 +90,8 @@ export const init = (adapter: typeof oicqAdapter) => {
 }
 
 export const broadcast = (channel: string, data?: any) => io.to('authed').emit(channel, data)
+export const broadcastDatabaseUpgradeProgress = (progress: DatabaseUpgradeProgress) => {
+    latestDatabaseUpgradeProgress = { ...progress }
+    io.to('authed').emit('dbUpgradeProgress', latestDatabaseUpgradeProgress)
+}
 export const getClientsCount = () => io.sockets.sockets.size

@@ -120,10 +120,13 @@
             <p v-if="errmsg" class="error">
                 {{ errmsg }}
             </p>
-            <div v-if="dbUpgrade.total > 0" class="db-upgrade-progress">
+            <div v-if="dbUpgrade.active" class="db-upgrade-progress">
                 <p>{{ dbUpgrade.message }}</p>
                 <el-progress
-                    :percentage="Math.round((dbUpgrade.step / dbUpgrade.total) * 100)"
+                    :percentage="
+                        dbUpgrade.total > 0 ? Math.min(100, Math.round((dbUpgrade.step / dbUpgrade.total) * 100)) : 0
+                    "
+                    :indeterminate="dbUpgrade.total <= 0"
                     :stroke-width="16"
                     :text-inside="true"
                 />
@@ -169,6 +172,7 @@
 <script>
 import { ipcRenderer } from 'electron'
 import ipc from '../utils/ipc'
+import { createRendererLifecycleScope } from '../utils/rendererLifecycleScope'
 import md5 from 'md5'
 import QrcodeDrawer from '../components/QrcodeDrawer'
 
@@ -191,7 +195,7 @@ export default {
             },
             disabled: false,
             errmsg: '',
-            dbUpgrade: { step: 0, total: 0, message: '' },
+            dbUpgrade: { active: false, step: 0, total: 0, message: '' },
             shouldSubmitSmsCode: false,
             smsCode: '',
             verifyUrl: '',
@@ -305,7 +309,9 @@ export default {
         },
     },
     async created() {
+        this.lifecycleScope = createRendererLifecycleScope()
         this.ver = await ipc.getVersion()
+        this.dbUpgrade = await ipc.getDbUpgradeProgress()
         const _form = await ipc.getAccount()
         if (!_form.signAPIAddress) _form.signAPIAddress = ''
         this.apkInfoStr = _form.apkInfo || ''
@@ -323,13 +329,13 @@ export default {
                 }
             }
         }
-        ipcRenderer.on('error', (_, msg) => {
-            if (loginTimeout) clearTimeout(loginTimeout) && (loginTimeout = null)
-            if (qrLoginInterval) clearInterval(qrLoginInterval) && (qrLoginInterval = null)
+        this.lifecycleScope.onIpc('error', (_, msg) => {
+            this.clearLoginTimeout()
+            this.clearQrLoginInterval()
             this.errmsg = msg
             this.disabled = false
             this.shouldSubmitSmsCode = false
-            this.dbUpgrade = { step: 0, total: 0, message: '' }
+            this.dbUpgrade = { active: false, step: 0, total: 0, message: '' }
 
             const tmp = String(msg).split(' ')
             const code = tmp[tmp.length - 1]
@@ -354,27 +360,42 @@ export default {
                     break
             }
         })
-        ipcRenderer.on('smsCodeVerify', (_, data) => {
-            if (loginTimeout) clearTimeout(loginTimeout)
+        this.lifecycleScope.onIpc('smsCodeVerify', (_, data) => {
+            this.clearLoginTimeout()
             const parsed = JSON.parse(data)
             console.log(parsed.url)
             this.shouldSubmitSmsCode = true
             this.verifyUrl = parsed.url
             this.phone = parsed.phone
         })
-        ipcRenderer.on('qrcodeLogin', async (_, url) => {
-            if (qrLoginInterval) clearInterval(qrLoginInterval)
-            qrLoginInterval = setInterval(() => {
+        this.lifecycleScope.onIpc('qrcodeLogin', async (_, url) => {
+            this.clearQrLoginInterval()
+            qrLoginInterval = this.lifecycleScope.interval(() => {
                 const submitForm = { ...this.form, protocol: Number(this.form.protocol) || 2 }
                 ipcRenderer.send('createBot', submitForm)
             }, 5 * 1000)
         })
-        ipcRenderer.on('dbUpgradeProgress', (_, { step, total, message }) => {
-            this.dbUpgrade = { step, total, message }
-            if (loginTimeout) clearTimeout(loginTimeout) && (loginTimeout = null)
+        this.lifecycleScope.onIpc('dbUpgradeProgress', (_, progress) => {
+            this.dbUpgrade = progress
+            this.clearLoginTimeout()
         })
     },
+    beforeDestroy() {
+        this.lifecycleScope?.dispose()
+        loginTimeout = null
+        qrLoginInterval = null
+    },
     methods: {
+        clearLoginTimeout() {
+            if (!loginTimeout) return
+            this.lifecycleScope.cancelTimeout(loginTimeout)
+            loginTimeout = null
+        },
+        clearQrLoginInterval() {
+            if (!qrLoginInterval) return
+            this.lifecycleScope.cancelInterval(qrLoginInterval)
+            qrLoginInterval = null
+        },
         onCategoryChange() {
             // 切换设备类型时，自动选择该类型的第一个协议版本
             const category = this.protocolCategories.find((c) => c.name === this.selectedProtocolCategory)
@@ -386,7 +407,7 @@ export default {
             this.$refs[formName].validate(async (valid) => {
                 if (valid || this.$route.query.disableIdLogin === 'true') {
                     this.disabled = true
-                    this.dbUpgrade = { step: 0, total: 0, message: '' }
+                    this.dbUpgrade = { active: false, step: 0, total: 0, message: '' }
                     if (this.form.password && !/^([a-f\d]{32}|[A-F\d]{32})$/.test(this.form.password))
                         this.form.password = md5(this.form.password)
                     if (!this.form.signAPIAddress) {
@@ -396,8 +417,8 @@ export default {
                         this.$message('使用新版本时建议使用 NT 上线以支持部分新功能')
                     }
                     if (this.form.password) {
-                        if (loginTimeout) clearTimeout(loginTimeout)
-                        loginTimeout = setTimeout(() => {
+                        this.clearLoginTimeout()
+                        loginTimeout = this.lifecycleScope.timeout(() => {
                             this.$alert(
                                 '登录时间似乎过长了，请检查网络是否正常，切换非同类协议请先删除 token，若仍无法登录请携带日志反馈',
                             )
@@ -429,16 +450,16 @@ export default {
         sendSmsCode() {
             ipcRenderer.send('submitSmsCode', 'sendSmsCode')
             this.sendTime = 60
-            const timer = setInterval(() => {
+            const timer = this.lifecycleScope.interval(() => {
                 if (this.sendTime === 0) {
-                    clearInterval(timer)
+                    this.lifecycleScope.cancelInterval(timer)
                     return
                 }
                 this.sendTime--
             }, 1000)
         },
         QRCodeVerify() {
-            if (loginTimeout) clearTimeout(loginTimeout)
+            this.clearLoginTimeout()
             ipcRenderer.send('QRCodeVerify', this.verifyUrl)
         },
         cannotLogin() {

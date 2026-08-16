@@ -7,7 +7,12 @@ import Message from '@icalingua/types/Message'
 import Room from '@icalingua/types/Room'
 import ChatGroup from '@icalingua/types/ChatGroup'
 import { DBVersion, MessageInSQLDB } from '@icalingua/types/SQLTableTypes'
+import DatabaseUpgradeProgress from '@icalingua/types/DatabaseUpgradeProgress'
+import MessagePageOptions, { MessageCursor } from '@icalingua/types/MessagePage'
 import StorageProvider from '@icalingua/types/StorageProvider'
+import { escapeSearchLikePattern, normalizeSearchText } from './MessageSearchIndex'
+import { messageIdTime, messageIdsEquivalent } from './MessageId'
+import SQLStorageProviderWorker from './SQLStorageProviderWorker'
 import upg0to1 from './SQLUpgradeScript/0to1'
 import upg1to2 from './SQLUpgradeScript/1to2'
 import upg2to3 from './SQLUpgradeScript/2to3'
@@ -26,8 +31,15 @@ import upg14to15 from './SQLUpgradeScript/14to15'
 import upg15to16 from './SQLUpgradeScript/15to16'
 import upg16to17 from './SQLUpgradeScript/16to17'
 import upg17to18 from './SQLUpgradeScript/17to18'
+import upg18to19 from './SQLUpgradeScript/18to19'
+import upg19to20 from './SQLUpgradeScript/19to20'
 
-const dbVersionLatest = 18
+const dbVersionLatest = 20
+
+const normalizeRoomId = (roomId: unknown): string => {
+    const value = String(roomId || 0) || '0'
+    return /^-?\d+\.0$/.test(value) ? value.slice(0, -2) : value
+}
 
 /** PostgreSQL 和 MySQL/MariaDB 连接需要的信息的类型定义 */
 interface PgMyOpt {
@@ -36,11 +48,13 @@ interface PgMyOpt {
     password: string
     database: string
     dataPath?: never
+    searchDataPath?: string
 }
 
 /** SQLite 存放 DB 文件需要的信息的类型定义 */
 interface SQLiteOpt {
     dataPath: string
+    searchDataPath?: string
     host?: never
     user?: never
     password?: never
@@ -53,7 +67,7 @@ export default class SQLStorageProvider implements StorageProvider {
     db: Knex
     errorHandle: Function
     /** 数据库升级进度回调，参数：(当前步骤, 总步骤, 描述) */
-    onUpgradeProgress: (step: number, total: number, message: string) => void
+    onUpgradeProgress?: (progress: DatabaseUpgradeProgress) => void
     private qid: string
 
     /** `constructor` 方法。这里会判断数据库类型并建立连接。 */
@@ -62,7 +76,17 @@ export default class SQLStorageProvider implements StorageProvider {
         type: 'pg' | 'mysql' | 'sqlite3',
         connectOpt: PgMyOpt | SQLiteOpt,
         errorHandle: Function = console.error,
+        sqliteReadOnly = false,
+        isWorkerInstance = false,
     ) {
+        if (type === 'sqlite3' && !isWorkerInstance) {
+            return new SQLStorageProviderWorker(
+                id,
+                type,
+                connectOpt as SQLiteOpt,
+                errorHandle,
+            ) as unknown as SQLStorageProvider
+        }
         this.id = id
         this.qid = `eqq${id}`
         this.type = type
@@ -82,26 +106,30 @@ export default class SQLStorageProvider implements StorageProvider {
                     })
                 }
                 this.db = knex({
-                    client: 'sqlite3',
+                    client: 'better-sqlite3',
                     connection: {
                         filename: `${path.join(dbPath, this.qid)}.db`,
                         charset: 'utf8mb4',
                     },
                     useNullAsDefault: true,
                     pool: {
-                        min: 2,
-                        max: 2,
+                        min: 1,
+                        max: 1,
                         afterCreate: (conn: any, done: any) => {
-                            conn.exec(
-                                [
-                                    'PRAGMA journal_mode = WAL', // 读写并发，不阻塞
+                            try {
+                                const pragmas = [
+                                    ...(sqliteReadOnly ? [] : ['PRAGMA journal_mode = WAL']), // 读写并发，不阻塞
                                     'PRAGMA busy_timeout = 5000', // 写入遇锁等待 5 秒
                                     'PRAGMA synchronous = NORMAL', // WAL 下 NORMAL 就够安全，比 FULL 快一倍写入
                                     'PRAGMA cache_size = -16384', // 16MB 页缓存，加速大量消息的查询
                                     'PRAGMA mmap_size = 67108864', // 64MB 内存映射，减少磁盘 I/O
-                                ].join('; '),
-                                (err: any) => done(err, conn),
-                            )
+                                    ...(sqliteReadOnly ? ['PRAGMA query_only = ON'] : []),
+                                ]
+                                conn.exec(pragmas.join('; '))
+                                done(null, conn)
+                            } catch (error) {
+                                done(error, conn)
+                            }
                         },
                     },
                 })
@@ -132,12 +160,18 @@ export default class SQLStorageProvider implements StorageProvider {
     private roomConToDB(room: Partial<Room>): Record<string, any> {
         try {
             if (room) {
-                return {
+                const converted: Record<string, any> = {
                     ...room,
                     users: JSON.stringify(room.users),
                     lastMessage: JSON.stringify(room.lastMessage),
                     at: JSON.stringify(room.at),
                 }
+                if (room.roomId !== undefined && room.roomId !== null) {
+                    const roomId = normalizeRoomId(room.roomId)
+                    if (roomId === '0') return null
+                    converted.roomId = roomId
+                }
+                return converted
             }
             return null
         } catch (e) {
@@ -165,24 +199,46 @@ export default class SQLStorageProvider implements StorageProvider {
     }
 
     /** 私有方法，将 icalingua 的 message 转换成适合放在数据库里的格式 */
-    private msgConToDB(message: Message, roomId: number): Record<string, any> {
+    private msgConToDB(message: Partial<Message>, roomId?: number): Record<string, any> {
         try {
-            if (message)
-                return {
-                    ...message,
-                    senderId: `${message.senderId}`,
-                    _id: `${message._id}`,
-                    file: JSON.stringify(message.file),
-                    files: JSON.stringify(message.files),
-                    replyMessage: JSON.stringify(message.replyMessage),
-                    at: JSON.stringify(message.at),
-                    mirai: JSON.stringify(message.mirai),
-                    roomId,
+            if (message) {
+                const converted: Record<string, any> = { ...message }
+                if (message.senderId !== undefined && message.senderId !== null) {
+                    converted.senderId = `${message.senderId}`
                 }
+                if (message._id !== undefined && message._id !== null) converted._id = `${message._id}`
+                for (const field of ['file', 'files', 'replyMessage', 'at', 'mirai'] as const) {
+                    if (!Object.prototype.hasOwnProperty.call(message, field)) continue
+                    if (message[field] === undefined) delete converted[field]
+                    else converted[field] = JSON.stringify(message[field])
+                }
+                if (roomId !== undefined) converted.roomId = roomId
+                return converted
+            }
             return null
         } catch (e) {
             this.errorHandle(e)
         }
+    }
+
+    private async filterNewMessages(
+        messages: Message[],
+        database: Knex | Knex.Transaction = this.db,
+    ): Promise<Message[]> {
+        const uniqueMessages = new Map<string, Message>()
+        for (const message of messages) {
+            const id = String(message?._id)
+            if (!uniqueMessages.has(id)) uniqueMessages.set(id, message)
+        }
+        const existingIds = new Set<string>()
+        for (const ids of lodash.chunk(Array.from(uniqueMessages.keys()), 200)) {
+            if (!ids.length) continue
+            const rows = await database<MessageInSQLDB>('messages').whereIn('_id', ids).select('_id')
+            for (const row of rows) existingIds.add(String(row._id))
+        }
+        return Array.from(uniqueMessages, ([id, message]) => ({ id, message }))
+            .filter(({ id }) => !existingIds.has(id))
+            .map(({ message }) => message)
     }
 
     /** 私有方法，将 message 从数据库内格式转换成 icalingua 使用的格式 */
@@ -238,6 +294,15 @@ export default class SQLStorageProvider implements StorageProvider {
         }
     }
 
+    private reportUpgradeProgress(progress: DatabaseUpgradeProgress) {
+        if (!this.onUpgradeProgress) return
+        try {
+            this.onUpgradeProgress(progress)
+        } catch (e) {
+            this.errorHandle(e)
+        }
+    }
+
     /** 私有方法，用来根据当前数据库版本对数据库进行升级，从而在 Icalingua 使用的数据类型发生改变时，数据库可以存放下它们 */
     private async updateDB(dbVersion: number) {
         console.log('info', '正在升级数据库')
@@ -245,7 +310,7 @@ export default class SQLStorageProvider implements StorageProvider {
         let step = 0
         const report = (msg: string) => {
             step++
-            if (this.onUpgradeProgress) this.onUpgradeProgress(step, total, msg)
+            this.reportUpgradeProgress({ active: true, step, total, message: msg })
         }
         // 这个 switch 居然不用 break，好耶！
         try {
@@ -275,38 +340,41 @@ export default class SQLStorageProvider implements StorageProvider {
                     report('升级数据库 v7 → v8')
                     await upg7to8(this.db)
                 case 8:
+                    report('升级数据库 v8 → v9')
                     if (dbVersion >= 7) {
-                        report('升级数据库 v8 → v9')
                         await upg8to9(this.db)
                     }
                 case 9:
+                    report('升级数据库 v9 → v10')
                     if (dbVersion >= 7) {
-                        report('升级数据库 v9 → v10')
                         await upg9to10(this.db)
                     }
                 case 10:
                     report('升级数据库 v10 → v11')
-                    await upg10to11(this.db)
-                case 11:
                     if (dbVersion >= 7) {
-                        report('升级数据库 v11 → v12')
+                        await upg10to11(this.db)
+                    }
+                case 11:
+                    report('升级数据库 v11 → v12')
+                    if (dbVersion >= 7) {
                         await upg11to12(this.db)
                     }
                 case 12:
+                    report('升级数据库 v12 → v13')
                     if (dbVersion >= 7) {
-                        report('升级数据库 v12 → v13')
                         await upg12to13(this.db)
                     }
                 case 13:
+                    report('升级数据库 v13 → v14')
                 //await upg13to14(this.db)
                 case 14:
+                    report('升级数据库 v14 → v15')
                     if (dbVersion >= 7) {
-                        report('升级数据库 v14 → v15')
                         await upg14to15(this.db)
                     }
                 case 15:
+                    report('升级数据库 v15 → v16')
                     if (dbVersion >= 7) {
-                        report('升级数据库 v15 → v16')
                         await upg15to16(this.db)
                     }
                 case 16:
@@ -315,6 +383,12 @@ export default class SQLStorageProvider implements StorageProvider {
                 case 17:
                     report('升级数据库 v17 → v18')
                     await upg17to18(this.db)
+                case 18:
+                    report('升级数据库 v18 → v19')
+                    await upg18to19(this.db)
+                case 19:
+                    report('升级数据库 v19 → v20')
+                    await upg19to20(this.db)
                 default:
                     break
             }
@@ -368,6 +442,7 @@ export default class SQLStorageProvider implements StorageProvider {
                     table.text('users')
                     table.text('lastMessage')
                     table.string('at').nullable()
+                    table.string('atMessageId').nullable()
                     table.boolean('autoDownload').nullable()
                     table.string('downloadPath').nullable()
                 })
@@ -382,7 +457,6 @@ export default class SQLStorageProvider implements StorageProvider {
                     table.string('senderId')
                     table.string('username')
                     table.text('content').nullable()
-                    table.boolean('markdown').nullable()
                     table.text('code').nullable()
                     table.string('timestamp')
                     table.string('date')
@@ -405,7 +479,9 @@ export default class SQLStorageProvider implements StorageProvider {
                     table.bigInteger('bubble_id').nullable()
                     table.bigInteger('subid').nullable()
                     table.string('recallInfo').nullable()
+                    table.boolean('markdown').nullable()
                     table.index(['roomId', 'time'])
+                    table.index(['senderId', 'roomId', 'time'])
                     //table.index(['subid', 'time'])
                 })
             }
@@ -439,15 +515,21 @@ export default class SQLStorageProvider implements StorageProvider {
             const dbVersion = await this.db<DBVersion>(`dbVersion`).select('dbVersion')
             // 若版本低于当前版本则启动升级函数
             if (dbVersion[0].dbVersion < dbVersionLatest) {
-                if (this.onUpgradeProgress)
-                    this.onUpgradeProgress(0, dbVersionLatest - dbVersion[0].dbVersion, '正在升级数据库...')
+                this.reportUpgradeProgress({
+                    active: true,
+                    step: 0,
+                    total: dbVersionLatest - dbVersion[0].dbVersion,
+                    message: '正在升级数据库...',
+                })
                 await this.updateDB(dbVersion[0].dbVersion)
             }
 
             // 删除异常的聊天房间
-            this.db(`rooms`).whereNull('roomId').delete()
+            await this.db(`rooms`).whereNull('roomId').delete()
+            // 删除roomId为0的房间
+            await this.db(`rooms`).where('roomId', '=', '0').delete()
 
-            // PostgreSQL 专用：为 messages.content 建立 pg_trgm GIN 索引，加速前导 %LIKE% 子串搜索
+            // PostgreSQL 专用：为 messages.content 建立 pg_trgm GIN 索引，加速 %LIKE% 子串搜索
             if (this.type === 'pg') await this.ensureTrgmSearchIndex()
         } catch (e) {
             this.errorHandle(e)
@@ -507,7 +589,7 @@ export default class SQLStorageProvider implements StorageProvider {
      */
     async updateRoom(roomId: number, room: Partial<Room>): Promise<any> {
         try {
-            await this.db(`rooms`).where('roomId', '=', roomId).update(this.roomConToDB(room))
+            await this.db(`rooms`).where('roomId', '=', normalizeRoomId(roomId)).update(this.roomConToDB(room))
         } catch (e) {
             this.errorHandle(e)
         }
@@ -520,7 +602,7 @@ export default class SQLStorageProvider implements StorageProvider {
      */
     async removeRoom(roomId: number): Promise<any> {
         try {
-            await this.db(`rooms`).where('roomId', '=', roomId).delete()
+            await this.db(`rooms`).where('roomId', '=', normalizeRoomId(roomId)).delete()
         } catch (e) {
             this.errorHandle(e)
         }
@@ -548,8 +630,8 @@ export default class SQLStorageProvider implements StorageProvider {
      */
     async getRoom(roomId: number): Promise<Room> {
         try {
-            const room = await this.db<Room>(`rooms`).where('roomId', '=', roomId).select('*')
-            return this.roomConFromDB(room[0])
+            const room = await this.db<Room>(`rooms`).where('roomId', '=', normalizeRoomId(roomId)).first()
+            return this.roomConFromDB(room)
         } catch (e) {
             this.errorHandle(e)
         }
@@ -705,7 +787,9 @@ export default class SQLStorageProvider implements StorageProvider {
      */
     async addMessage(roomId: number, message: Message): Promise<any> {
         try {
-            await this.db<Message>('messages').insert(this.msgConToDB(message, roomId)).onConflict().ignore()
+            const newMessages = await this.filterNewMessages([message])
+            if (!newMessages.length) return
+            await this.db<Message>('messages').insert(this.msgConToDB(newMessages[0], roomId)).onConflict().ignore()
         } catch (e) {
             this.errorHandle(e)
         }
@@ -718,7 +802,7 @@ export default class SQLStorageProvider implements StorageProvider {
      */
     async updateMessage(roomId: number, messageId: string | number, message: Partial<Message>): Promise<any> {
         try {
-            await this.db<Message>('messages').where('_id', '=', `${messageId}`).update(message)
+            await this.db<Message>('messages').where('_id', '=', `${messageId}`).update(this.msgConToDB(message))
         } catch (e) {
             this.errorHandle(e)
         }
@@ -744,17 +828,69 @@ export default class SQLStorageProvider implements StorageProvider {
      *
      * 在进入房间时，该方法被调用。
      */
-    async fetchMessages(roomId: number, skip: number, limit: number): Promise<Message[]> {
+    private applyMessageCursor(query: any, options: MessagePageOptions) {
+        if (options?.before && options?.after) throw new Error('Message page cannot use before and after together')
+        const cursor = options?.before || options?.after
+        if (!cursor) return query
+        const operator = options.after ? '>' : '<'
+        return query.whereRaw(`(??, ??) ${operator} (?, ?)`, ['time', '_id', cursor.time, String(cursor.id)])
+    }
+
+    private orderMessagePage(query: any, options: MessagePageOptions) {
+        const direction = options?.after ? 'asc' : 'desc'
+        return query.orderBy('time', direction).orderBy('_id', direction)
+    }
+
+    async fetchMessages(roomId: number, options: MessagePageOptions, limit: number): Promise<Message[]> {
         try {
-            const messages = await this.db<MessageInSQLDB>('messages')
-                .where('roomId', roomId)
-                .orderBy('time', 'desc')
-                .limit(limit)
-                .offset(skip)
-                .select('*')
-            return messages.reverse().map((message) => this.msgConFromDB(message))
+            let query = this.db<MessageInSQLDB>('messages').where('roomId', roomId)
+            query = this.applyMessageCursor(query, options)
+            const messages = await this.orderMessagePage(query, options).limit(limit).select('*')
+            if (!options?.after) messages.reverse()
+            return messages.map((message) => this.msgConFromDB(message))
         } catch (e) {
             this.errorHandle(e)
+        }
+    }
+
+    async countUnreadMessagesFrom(roomId: number, messageId: string | number): Promise<number> {
+        try {
+            const target = await this.getMessage(roomId, String(messageId))
+            if (!target) return 0
+
+            const targetTime = Number(target.time || 0)
+            const targetId = String(target._id)
+            const result = await this.db<MessageInSQLDB>('messages')
+                .where('roomId', roomId)
+                .where((builder) => builder.whereNull('system').orWhere('system', false))
+                .andWhereRaw('(??, ??) >= (?, ?)', ['time', '_id', targetTime, targetId])
+                .count({ count: '*' })
+                .first()
+            return Number(result?.count || 0)
+        } catch (e) {
+            this.errorHandle(e)
+            return 0
+        }
+    }
+
+    async resolveUnreadTargetMessageId(roomId: number, unreadCount: number): Promise<string | null> {
+        try {
+            const count = Math.max(0, Math.trunc(Number(unreadCount) || 0))
+            if (!count) return null
+
+            let query = this.db<MessageInSQLDB>('messages')
+                .where('roomId', roomId)
+                .where((builder) => builder.whereNull('system').orWhere('system', false))
+            query = this.orderMessagePage(query, {})
+
+            const target = await query
+                .offset(count - 1)
+                .select('_id')
+                .first()
+            return target?._id === undefined || target?._id === null ? null : String(target._id)
+        } catch (e) {
+            this.errorHandle(e)
+            return null
         }
     }
 
@@ -799,10 +935,26 @@ export default class SQLStorageProvider implements StorageProvider {
      * @param skip 跳过条数
      * @param limit 返回条数
      */
-    async searchMessages(roomId: number, keyword: string, skip: number, limit: number): Promise<Message[]> {
+    async searchMessages(
+        roomId: number,
+        keyword: string,
+        skip: number,
+        limit: number,
+        senderId?: string,
+        startTime?: number,
+        endTime?: number,
+    ): Promise<Message[]> {
         try {
-            let query = this.db<MessageInSQLDB>('messages').where('content', 'like', `%${keyword}%`)
+            const normalized = normalizeSearchText(keyword)
+            let query = this.db<MessageInSQLDB>('messages')
+            if (normalized) {
+                const escapedKeyword = escapeSearchLikePattern(normalized)
+                query = query.whereRaw("LOWER(COALESCE(content, '')) LIKE ? ESCAPE '!'", [`%${escapedKeyword}%`])
+            }
             if (roomId !== 0) query = query.where('roomId', roomId)
+            if (senderId !== undefined) query = query.where('senderId', senderId)
+            if (startTime !== undefined) query = query.where('time', '>=', startTime)
+            if (endTime !== undefined) query = query.where('time', '<=', endTime)
             const messages = await query.orderBy('time', 'desc').limit(limit).offset(skip).select('*')
             return messages.map((message) => {
                 const messageRoomId = Number(message.roomId)
@@ -841,14 +993,28 @@ export default class SQLStorageProvider implements StorageProvider {
      *
      * 在获取聊天历史消息时，该方法被调用。
      */
+    private async findMessageRecord(roomId: number, messageId: string): Promise<MessageInSQLDB> {
+        const exactMessage = await this.db<MessageInSQLDB>('messages')
+            .where('_id', messageId)
+            .where('roomId', roomId)
+            .select('*')
+            .first()
+        if (exactMessage) return exactMessage
+
+        const time = messageIdTime(messageId)
+        if (time === null) return null
+        const targetTime = time * 1000
+        const candidates = await this.db<MessageInSQLDB>('messages')
+            .where('roomId', roomId)
+            .whereBetween('time', [targetTime - 2000, targetTime + 2000])
+            .select('*')
+        return candidates.find((candidate) => messageIdsEquivalent(candidate._id, messageId)) || null
+    }
+
     async getMessage(roomId: number, messageId: string): Promise<Message> {
         try {
-            const message = await this.db<MessageInSQLDB>('messages')
-                .where('_id', messageId)
-                .where('roomId', roomId)
-                .select('*')
-            if (message.length === 0) return null
-            return this.msgConFromDB(message[0])
+            const message = await this.findMessageRecord(roomId, messageId)
+            return message ? this.msgConFromDB(message) : null
         } catch (e) {
             this.errorHandle(e)
         }
@@ -861,35 +1027,15 @@ export default class SQLStorageProvider implements StorageProvider {
      */
     async fetchMessagesAround(roomId: number, messageId: string, before: number, after: number): Promise<Message[]> {
         try {
-            // 先获取目标消息的时间
-            const targetMsg = await this.db<MessageInSQLDB>('messages')
-                .where('_id', messageId)
-                .where('roomId', roomId)
-                .select('time')
-                .first()
+            const targetMsg = await this.findMessageRecord(roomId, messageId)
             if (!targetMsg) return []
 
-            const targetTime = targetMsg.time
-
-            // 获取目标消息之前的消息（时间小于等于目标时间，按时间倒序取 before 条）
-            const beforeMessages = await this.db<MessageInSQLDB>('messages')
-                .where('roomId', roomId)
-                .where('time', '<', targetTime)
-                .orderBy('time', 'desc')
-                .limit(before)
-                .select('*')
-
-            // 获取目标消息及之后的消息（时间大于等于目标时间，按时间正序取 after + 1 条）
-            const afterMessages = await this.db<MessageInSQLDB>('messages')
-                .where('roomId', roomId)
-                .where('time', '>=', targetTime)
-                .orderBy('time', 'asc')
-                .limit(after + 1)
-                .select('*')
-
-            // 合并并按时间排序
-            const allMessages = [...beforeMessages.reverse(), ...afterMessages]
-            return allMessages.map((message) => this.msgConFromDB(message))
+            const cursor: MessageCursor = { time: Number(targetMsg.time || 0), id: targetMsg._id }
+            const [beforeMessages, afterMessages] = await Promise.all([
+                before > 0 ? this.fetchMessages(roomId, { before: cursor }, before) : Promise.resolve([]),
+                after > 0 ? this.fetchMessages(roomId, { after: cursor }, after) : Promise.resolve([]),
+            ])
+            return [...beforeMessages, this.msgConFromDB(targetMsg), ...afterMessages]
         } catch (e) {
             this.errorHandle(e)
         }
@@ -902,12 +1048,14 @@ export default class SQLStorageProvider implements StorageProvider {
      */
     async addMessages(roomId: number, messages: Message[]): Promise<any> {
         try {
-            const msgToInsert = messages.map((message) => this.msgConToDB(message, roomId))
-            const chunkedMessages = lodash.chunk(msgToInsert, 200)
-            const pAry = chunkedMessages.map(async (chunkedMessage) => {
-                await this.db<Message>('messages').insert(chunkedMessage).onConflict('_id').ignore()
+            const newMessages = await this.db.transaction(async (transaction) => {
+                const candidates = await this.filterNewMessages(messages, transaction)
+                const msgToInsert = candidates.map((message) => this.msgConToDB(message, roomId))
+                for (const chunkedMessage of lodash.chunk(msgToInsert, 200)) {
+                    await transaction<Message>('messages').insert(chunkedMessage).onConflict('_id').ignore()
+                }
+                return candidates
             })
-            await Promise.all(pAry)
         } catch (e) {
             return e
         }
