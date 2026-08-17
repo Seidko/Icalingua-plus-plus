@@ -83,6 +83,7 @@ export const {
     sendGroupSign,
     getDisabledFeatures,
     sendGroupPoke,
+    sendButtonCallback,
     getPrivateFileUrl,
 } = adapter
 export const fetchLatestHistory = (roomId: number) => {
