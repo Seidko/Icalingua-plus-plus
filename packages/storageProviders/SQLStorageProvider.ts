@@ -33,8 +33,13 @@ import upg16to17 from './SQLUpgradeScript/16to17'
 import upg17to18 from './SQLUpgradeScript/17to18'
 import upg18to19 from './SQLUpgradeScript/18to19'
 import upg19to20 from './SQLUpgradeScript/19to20'
+import upg20to21 from './SQLUpgradeScript/20to21'
+import upg21to22 from './SQLUpgradeScript/21to22'
+import upg22to23 from './SQLUpgradeScript/22to23'
+import upg23to24 from './SQLUpgradeScript/23to24'
+import upg24to25 from './SQLUpgradeScript/24to25'
 
-const dbVersionLatest = 20
+const dbVersionLatest = 25
 
 const normalizeRoomId = (roomId: unknown): string => {
     const value = String(roomId || 0) || '0'
@@ -207,7 +212,7 @@ export default class SQLStorageProvider implements StorageProvider {
                     converted.senderId = `${message.senderId}`
                 }
                 if (message._id !== undefined && message._id !== null) converted._id = `${message._id}`
-                for (const field of ['file', 'files', 'replyMessage', 'at', 'mirai'] as const) {
+                for (const field of ['file', 'files', 'replyMessage', 'at', 'mirai', 'button_rows'] as const) {
                     if (!Object.prototype.hasOwnProperty.call(message, field)) continue
                     if (message[field] === undefined) delete converted[field]
                     else converted[field] = JSON.stringify(message[field])
@@ -255,6 +260,7 @@ export default class SQLStorageProvider implements StorageProvider {
                     replyMessage: JSON.parse(message.replyMessage),
                     at: JSON.parse(message.at),
                     mirai: JSON.parse(message.mirai),
+                    button_rows: JSON.parse(message.button_rows),
                     markdown: !!message.markdown,
                 } as Message
             }
@@ -389,6 +395,21 @@ export default class SQLStorageProvider implements StorageProvider {
                 case 19:
                     report('升级数据库 v19 → v20')
                     await upg19to20(this.db)
+                case 20:
+                    report('升级数据库 v20 → v21')
+                    await upg20to21(this.db)
+                case 21:
+                    report('升级数据库 v21 → v22')
+                    await upg21to22(this.db)
+                case 22:
+                    report('升级数据库 v22 → v23')
+                    await upg22to23(this.db)
+                case 23:
+                    report('升级数据库 v23 → v24')
+                    await upg23to24(this.db)
+                case 24:
+                    report('升级数据库 v24 → v25')
+                    await upg24to25(this.db)
                 default:
                     break
             }
@@ -480,6 +501,7 @@ export default class SQLStorageProvider implements StorageProvider {
                     table.bigInteger('subid').nullable()
                     table.string('recallInfo').nullable()
                     table.boolean('markdown').nullable()
+                    table.text('button_rows').nullable()
                     table.index(['roomId', 'time'])
                     table.index(['senderId', 'roomId', 'time'])
                     //table.index(['subid', 'time'])
