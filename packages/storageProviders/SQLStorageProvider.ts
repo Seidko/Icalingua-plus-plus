@@ -11,6 +11,12 @@ import DatabaseUpgradeProgress from '@icalingua/types/DatabaseUpgradeProgress'
 import MessagePageOptions, { MessageCursor } from '@icalingua/types/MessagePage'
 import StorageProvider from '@icalingua/types/StorageProvider'
 import { escapeSearchLikePattern, normalizeSearchText } from './MessageSearchIndex'
+import {
+    legacyAtMetadataName,
+    legacyAtMigrationVersion,
+    runLegacyAtMigration,
+    tryMigrateLegacyAtMessage,
+} from './LegacyAtMigration'
 import { messageIdTime, messageIdsEquivalent } from './MessageId'
 import SQLStorageProviderWorker from './SQLStorageProviderWorker'
 import upg0to1 from './SQLUpgradeScript/0to1'
@@ -66,6 +72,53 @@ interface SQLiteOpt {
     database?: never
 }
 
+interface MessageSearchIndex {
+    readonly isReady: boolean
+    onReady?: () => void
+    open(): Promise<void>
+    close(): Promise<void>
+    validate(): Promise<void>
+    getSyncGeneration?(): Promise<number | null>
+    syncMessages(messages: SQLiteSearchMessage[], expectedGeneration?: number): Promise<void>
+    requestRebuild(times?: number | number[]): Promise<void>
+    searchTimes(keyword: string, options: SQLiteMessageSearchTimesOptions): Promise<number[] | null>
+    countTimes(keyword: string): Promise<number | null>
+}
+
+export type MessageSearchIndexFactory = (
+    filePath: string,
+    callbacks: SQLiteMessageSearchIndexCallbacks,
+    errorHandle: (error: unknown) => void,
+) => MessageSearchIndex
+
+const createMessageSearchIndexWorker: MessageSearchIndexFactory = (filePath, callbacks, errorHandle) =>
+    new SQLiteMessageSearchIndexWorker(filePath, callbacks, errorHandle)
+
+// Move larger pages across the Worker boundary, then split the source lookup
+// below the conservative 900-parameter budget used by WHERE IN. FTS writes are
+// still independently chunked by SQLiteMessageSearchIndex.
+const sqlSearchReadBatchSize = 800
+const sqlSearchBuildBatchSize = 4000
+const sqlSearchValidationBatchSize = 4000
+const sqlMessageWriteBatchSize = 200
+const messageMetadataTable = 'dbMetadata'
+
+const parseMessageJsonField = (value: unknown): unknown => {
+    if (typeof value !== 'string') return value
+    try {
+        return JSON.parse(value)
+    } catch {
+        return value
+    }
+}
+
+const serializeMessageJsonField = (value: unknown, original: unknown): string | null => {
+    if (value === undefined || (value === null && (original === null || original === undefined))) {
+        return original === undefined ? null : (original as string | null)
+    }
+    return JSON.stringify(value)
+}
+
 export default class SQLStorageProvider implements StorageProvider {
     id: string
     type: 'pg' | 'mysql' | 'sqlite3'
@@ -74,6 +127,10 @@ export default class SQLStorageProvider implements StorageProvider {
     /** 数据库升级进度回调，参数：(当前步骤, 总步骤, 描述) */
     onUpgradeProgress?: (progress: DatabaseUpgradeProgress) => void
     private qid: string
+    private searchIndex: MessageSearchIndex
+    private legacyAtMigrationStarted = false
+    private legacyAtMigrationPromise: Promise<void> | null = null
+    private closed = false
 
     /** `constructor` 方法。这里会判断数据库类型并建立连接。 */
     constructor(
@@ -159,6 +216,20 @@ export default class SQLStorageProvider implements StorageProvider {
             default:
                 break
         }
+        const searchDataPath =
+            (connectOpt as any).searchDataPath || (connectOpt as any).dataPath || path.join(process.cwd(), 'data')
+        const searchDbPath = path.join(searchDataPath, 'databases', `${this.qid}_search.db`)
+        this.searchIndex = (searchIndexFactory || createMessageSearchIndexWorker)(
+            searchDbPath,
+            {
+                ...createSQLiteMessageSearchSourceCallbacks((request) => this.readMessageSearchSource(request)),
+                reportProgress: (progress) => this.reportUpgradeProgress(progress),
+                buildBatchSize: sqlSearchBuildBatchSize,
+                validationBatchSize: sqlSearchValidationBatchSize,
+            },
+            this.errorHandle as (error: unknown) => void,
+        )
+        this.searchIndex.onReady = () => this.scheduleLegacyAtMigration()
     }
 
     /** 私有方法，将 icalingua 的 room 转换成适合放在数据库里的格式 */
@@ -419,6 +490,155 @@ export default class SQLStorageProvider implements StorageProvider {
         }
     }
 
+    private async loadSearchTimes(afterTime: number, limit: number): Promise<number[]> {
+        const rows = await this.db<MessageInSQLDB>('messages')
+            .distinct('time')
+            .where('time', '>', Math.trunc(afterTime || 0))
+            .orderBy('time', 'asc')
+            .limit(Math.max(1, Math.trunc(limit)))
+        return rows.map((row: any) => Math.trunc(Number(row.time))).filter((time) => time > 0)
+    }
+
+    private async loadSearchMessagesByTimes(times: number[]): Promise<SQLiteSearchMessage[]> {
+        if (!times.length) return []
+        const messages: SQLiteSearchMessage[] = []
+        for (const batchTimes of lodash.chunk(times, sqlSearchReadBatchSize)) {
+            messages.push(
+                ...(await this.db<MessageInSQLDB>('messages')
+                    .select('time', 'content', 'roomId', 'senderId')
+                    .whereIn('time', batchTimes)
+                    .where('time', '>', 0)),
+            )
+        }
+        return messages
+    }
+
+    private async loadSearchTimeCounts(afterTime: number, limit: number): Promise<SQLiteSearchTimeCount[]> {
+        const rows = await this.db('messages')
+            .select('time')
+            .count({ messageCount: '*' })
+            .where('time', '>', Math.trunc(afterTime || 0))
+            .groupBy('time')
+            .orderBy('time', 'asc')
+            .limit(Math.max(1, Math.trunc(limit)))
+        return rows.map((row: any) => ({
+            time: Math.trunc(Number(row.time)),
+            messageCount: Math.max(0, Number(row.messageCount || 0)),
+        }))
+    }
+
+    private async countSearchMessages(): Promise<number> {
+        const result: any = await this.db('messages').where('time', '>', 0).count({ count: '*' }).first()
+        return Number(result?.count || Object.values(result || {})[0] || 0)
+    }
+
+    /** Internal Worker RPC used only to feed the disposable SQLite FTS sidecar. */
+    async readMessageSearchSource(request: SQLiteMessageSearchSourceRequest): Promise<SQLiteMessageSearchSourceResult> {
+        switch (request.operation) {
+            case 'loadTimes':
+                return this.loadSearchTimes(request.afterTime, request.limit)
+            case 'loadMessagesByTimes':
+                return this.loadSearchMessagesByTimes(request.times)
+            case 'loadMessageTimeCounts':
+                return this.loadSearchTimeCounts(request.afterTime, request.limit)
+            case 'countMessages':
+                return this.countSearchMessages()
+        }
+    }
+
+    private async ensureMessageSearchSchema(): Promise<void> {
+        await this.searchIndex.open()
+    }
+
+    private async migrateLegacyAtBatch(times: number[]): Promise<void> {
+        const rows = await this.db<MessageInSQLDB>('messages')
+            .whereIn('time', times)
+            .select('_id', 'content', 'file', 'files')
+        const updates = rows
+            .map((row) => {
+                const migrated = tryMigrateLegacyAtMessage({
+                    content: row.content,
+                    file: parseMessageJsonField(row.file),
+                    files: parseMessageJsonField(row.files),
+                })
+                if (!migrated) return null
+                return {
+                    _id: String(row._id),
+                    content: migrated.content,
+                    file: migrated.mediaChanged
+                        ? serializeMessageJsonField(migrated.file, row.file)
+                        : (row.file as unknown as string | null),
+                    files: migrated.mediaChanged
+                        ? serializeMessageJsonField(migrated.files, row.files)
+                        : (row.files as unknown as string | null),
+                }
+            })
+            .filter((row): row is { _id: string; content: string; file: string | null; files: string | null } =>
+                Boolean(row?._id),
+            )
+        if (!updates.length) return
+
+        await this.db.transaction(async (transaction) => {
+            for (const updateBatch of lodash.chunk(updates, sqlMessageWriteBatchSize)) {
+                await transaction('messages').insert(updateBatch).onConflict('_id').merge(['content', 'file', 'files'])
+            }
+        })
+    }
+
+    private scheduleLegacyAtMigration(): void {
+        if (this.closed || this.legacyAtMigrationStarted) return
+        this.legacyAtMigrationStarted = true
+        this.legacyAtMigrationPromise = new Promise<void>((resolve) => setImmediate(resolve))
+            .then(() => this.migrateLegacyAtMessages())
+            .catch((error) => {
+                if (this.closed) return
+                try {
+                    this.errorHandle(error)
+                } catch {}
+                try {
+                    this.reportUpgradeProgress({
+                        active: false,
+                        step: 0,
+                        total: 0,
+                        message: '',
+                    })
+                } catch {}
+            })
+    }
+
+    private async migrateLegacyAtMessages(): Promise<void> {
+        if (this.closed) return
+
+        await runLegacyAtMigration({
+            searchIndex: this.searchIndex,
+            isClosed: () => this.closed,
+            hasCompleted: async () => {
+                const metadata = await this.db(messageMetadataTable).where('name', legacyAtMetadataName).first()
+                return String(metadata?.value || '') === legacyAtMigrationVersion
+            },
+            migrateBatch: (times) => this.migrateLegacyAtBatch(times),
+            markCompleted: async () => {
+                await this.db(messageMetadataTable)
+                    .insert({ name: legacyAtMetadataName, value: legacyAtMigrationVersion })
+                    .onConflict('name')
+                    .merge({ value: legacyAtMigrationVersion })
+            },
+            reportProgress: (progress) => this.reportUpgradeProgress(progress),
+        })
+    }
+
+    isMessageSearchIndexReady(): boolean {
+        return this.searchIndex?.isReady === true
+    }
+
+    async validateMessageSearchIndex(): Promise<void> {
+        await this.searchIndex?.validate()
+    }
+
+    async searchMessageTimes(keyword: string, options: SQLiteMessageSearchTimesOptions): Promise<number[] | null> {
+        return (await this.searchIndex?.searchTimes(keyword, options)) ?? null
+    }
+
     /** 实现 {@link StorageProvider} 类的 connect 方法。
      * 名字叫 connect ，实际上只有另外两个 `StorageProvider` 在这个方法下真正地干了连接数据库的活儿。
      *
@@ -530,6 +750,16 @@ export default class SQLStorageProvider implements StorageProvider {
                     table.bigInteger('index')
                     table.text('rooms')
                     table.boolean('includeAllPersonal').defaultTo(false)
+                })
+            }
+
+            // 建表存放部分消息内容升级的元数据
+            const hasMessageMetadataTable = await this.db.schema.hasTable(messageMetadataTable)
+            if (!hasMessageMetadataTable) {
+                await this.db.schema.createTable(messageMetadataTable, (table) => {
+                    if (this.type === 'mysql') table.collate('utf8mb4_unicode_ci')
+                    table.string('name').primary()
+                    table.text('value').notNullable()
                 })
             }
 
@@ -1073,7 +1303,7 @@ export default class SQLStorageProvider implements StorageProvider {
             const newMessages = await this.db.transaction(async (transaction) => {
                 const candidates = await this.filterNewMessages(messages, transaction)
                 const msgToInsert = candidates.map((message) => this.msgConToDB(message, roomId))
-                for (const chunkedMessage of lodash.chunk(msgToInsert, 200)) {
+                for (const chunkedMessage of lodash.chunk(msgToInsert, sqlMessageWriteBatchSize)) {
                     await transaction<Message>('messages').insert(chunkedMessage).onConflict('_id').ignore()
                 }
                 return candidates
@@ -1088,7 +1318,10 @@ export default class SQLStorageProvider implements StorageProvider {
      * 应在进程退出前调用。
      */
     async close(): Promise<void> {
+        this.closed = true
         try {
+            if (this.legacyAtMigrationPromise) await this.legacyAtMigrationPromise
+            if (this.searchIndex) await this.searchIndex.close()
             if (this.db) {
                 await this.db.destroy()
             }
