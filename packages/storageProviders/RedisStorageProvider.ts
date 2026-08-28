@@ -6,14 +6,16 @@ import Room from '@icalingua/types/Room'
 import ChatGroup from '@icalingua/types/ChatGroup'
 import MessagePageOptions, { MessageCursor } from '@icalingua/types/MessagePage'
 import StorageProvider from '@icalingua/types/StorageProvider'
+import DatabaseUpgradeProgress from '@icalingua/types/DatabaseUpgradeProgress'
+import { messageMatchesKeyword, normalizeSearchText } from './MessageSearchIndex'
+import { messageIdTime, messageIdsEquivalent } from './MessageId'
 import {
     legacyAtMetadataName,
     legacyAtMigrationVersion,
+    legacyAtSearchKeyword,
     runLegacyAtMigration,
     tryMigrateLegacyAtMessage,
 } from './LegacyAtMigration'
-import { messageMatchesKeyword, normalizeSearchText } from './MessageSearchIndex'
-import { messageIdTime, messageIdsEquivalent } from './MessageId'
 
 const insertMessageScript = [
     "if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 1 then return 0 end",
@@ -23,66 +25,27 @@ const insertMessageScript = [
 ].join('\n')
 
 const redisMessageReadBatchSize = 1000
-const redisMigrationRoomConcurrency = 8
-
-const mapWithConcurrencyAndYield = async <T, R>(
-    values: T[],
-    concurrency: number,
-    callback: (value: T, index: number) => Promise<R>,
-): Promise<R[]> => {
-    const results: R[] = []
-    const batchSize = Math.max(1, Math.trunc(concurrency))
-    for (let offset = 0; offset < values.length; offset += batchSize) {
-        results.push(
-            ...(await Promise.all(
-                values.slice(offset, offset + batchSize).map((value, index) => callback(value, offset + index)),
-            )),
-        )
-        if (offset + batchSize < values.length) await new Promise<void>((resolve) => setImmediate(resolve))
-    }
-    return results
-}
 
 export default class RedisStorageProvider implements StorageProvider {
     qid: string
     connStr: string
     redis: Redis.Redis
-    private searchIndex: SQLiteMessageSearchIndexWorker
+    onUpgradeProgress?: (progress: DatabaseUpgradeProgress) => void
     private legacyAtMigrationStarted = false
     private legacyAtMigrationPromise: Promise<void> | null = null
     private closed = false
-    onUpgradeProgress?: (progress: DatabaseUpgradeProgress) => void
 
     /** `constructor` 方法。 */
     constructor(connStr: string, id: string) {
         this.connStr = connStr
         this.qid = `eqq:${id}`
-        this.searchIndex = new SQLiteMessageSearchIndexWorker(
-            path.join(searchDataPath, 'databases', `eqq${id}_search.db`),
-            {
-                loadTimes: (afterTime, limit) => this.loadSearchTimes(afterTime, limit),
-                loadMessagesByTimes: (times) => this.loadSearchMessagesByTimes(times),
-                loadMessageTimeCounts: (afterTime, limit) => this.loadSearchTimeCounts(afterTime, limit),
-                countMessages: () => this.countSearchMessages(),
-                reportProgress: (progress) => this.reportUpgradeProgress(progress),
-            },
-        )
-        this.searchIndex.onReady = () => this.scheduleLegacyAtMigration()
-    }
-
-    private reportUpgradeProgress(progress: DatabaseUpgradeProgress): void {
-        try {
-            this.onUpgradeProgress?.(progress)
-        } catch (error) {
-            console.error(error)
-        }
     }
 
     /** `connect` 方法。在这里与数据库建立连接。 */
     async connect(): Promise<void> {
-        this.closed = false
         this.redis = new Redis(this.connStr)
         await this.repairRoomAtMessageIds()
+        this.scheduleLegacyAtMigration()
     }
 
     private async repairRoomAtMessageIds(): Promise<void> {
@@ -101,7 +64,6 @@ export default class RedisStorageProvider implements StorageProvider {
     async close(): Promise<void> {
         this.closed = true
         if (this.legacyAtMigrationPromise) await this.legacyAtMigrationPromise
-        await this.searchIndex.close()
         if (this.redis) {
             await this.redis.quit()
         }
@@ -128,224 +90,6 @@ export default class RedisStorageProvider implements StorageProvider {
             }
         }
         return messages
-    }
-
-    private async getMessagesBySearchTimes(roomId: number, times: number[]): Promise<Message[]> {
-        if (!times.length) return []
-        const key = this.roomMessageListKey(roomId)
-        const pipeline = this.redis.pipeline()
-        for (const time of times) pipeline.zrangebyscore(key, time, time)
-        const replies = await pipeline.exec()
-        const ids = Array.from(
-            new Set((replies || []).flatMap((reply: any) => (Array.isArray(reply?.[1]) ? (reply[1] as string[]) : []))),
-        )
-        return this.getMessages(roomId, ids)
-    }
-
-    private async loadSearchTimes(afterTime: number, limit: number): Promise<number[]> {
-        const rooms = await this.getSearchRooms()
-        const roomTimes = await Promise.all(
-            rooms.map(async (room) => {
-                const key = this.roomMessageListKey(Number(room.roomId))
-                const times = new Set<number>()
-                let lowerTime = Math.trunc(afterTime || 0)
-                while (times.size < Math.max(1, Math.trunc(limit))) {
-                    const minScore = lowerTime > 0 ? `(${lowerTime}` : '(0'
-                    const values = await (this.redis.zrangebyscore as any)(
-                        key,
-                        minScore,
-                        '+inf',
-                        'WITHSCORES',
-                        'LIMIT',
-                        0,
-                        Math.max(1, Math.trunc(limit)),
-                    )
-                    if (!values.length) break
-                    const scores = Array.from(
-                        new Set<number>(
-                            values
-                                .filter((_: unknown, index: number) => index % 2 === 1)
-                                .map((value: unknown) => Math.trunc(Number(value)))
-                                .filter((time: number) => time > 0),
-                        ),
-                    )
-                    if (!scores.length) break
-                    scores.forEach((time) => times.add(time))
-                    const nextTime = Math.max(...scores)
-                    if (nextTime <= lowerTime) break
-                    lowerTime = nextTime
-                }
-                return times
-            }),
-        )
-        const times = new Set<number>()
-        for (const roomTimesForRoom of roomTimes) {
-            for (const time of roomTimesForRoom) times.add(time)
-        }
-        return Array.from(times)
-            .sort((left, right) => left - right)
-            .slice(0, Math.max(1, Math.trunc(limit)))
-    }
-
-    private async loadSearchMessageGroupsByTimes(
-        times: number[],
-    ): Promise<Array<{ roomId: number; messages: Message[] }>> {
-        if (!times.length) return []
-        const rooms = await this.getSearchRooms()
-        return mapWithConcurrencyAndYield(rooms, redisMigrationRoomConcurrency, async (room) => {
-            const roomId = Number(room.roomId)
-            return { roomId, messages: await this.getMessagesBySearchTimes(roomId, times) }
-        })
-    }
-
-    private async loadSearchMessagesByTimes(times: number[]): Promise<SQLiteSearchMessage[]> {
-        return (await this.loadSearchMessageGroupsByTimes(times)).flatMap(({ roomId, messages }) =>
-            messages.map((message) => ({
-                time: message.time,
-                content: message.content,
-                roomId,
-                senderId: message.senderId,
-            })),
-        )
-    }
-
-    private async loadSearchTimeCounts(afterTime: number, limit: number) {
-        const rooms = await this.getSearchRooms()
-        const roomCounts = await Promise.all(
-            rooms.map(async (room) => {
-                const key = this.roomMessageListKey(Number(room.roomId))
-                const counts = new Map<number, number>()
-                let lowerTime = Math.trunc(afterTime || 0)
-                while (counts.size < Math.max(1, Math.trunc(limit))) {
-                    const minScore = lowerTime > 0 ? `(${lowerTime}` : '(0'
-                    const values = await (this.redis.zrangebyscore as any)(
-                        key,
-                        minScore,
-                        '+inf',
-                        'WITHSCORES',
-                        'LIMIT',
-                        0,
-                        Math.max(1, Math.trunc(limit)),
-                    )
-                    if (!values.length) break
-                    const scores = Array.from(
-                        new Set<number>(
-                            values
-                                .filter((_: unknown, index: number) => index % 2 === 1)
-                                .map((value: unknown) => Math.trunc(Number(value)))
-                                .filter((time: number) => time > 0),
-                        ),
-                    )
-                    if (!scores.length) break
-                    const pipeline = this.redis.pipeline()
-                    scores.forEach((time) => pipeline.zcount(key, String(time), String(time)))
-                    const result = await pipeline.exec()
-                    scores.forEach((time, index) => {
-                        counts.set(time, Math.max(0, Number(result?.[index]?.[1] || 0)))
-                    })
-                    const nextTime = Math.max(...scores)
-                    if (nextTime <= lowerTime) break
-                    lowerTime = nextTime
-                }
-                return counts
-            }),
-        )
-        const counts = new Map<number, number>()
-        for (const roomCountsForRoom of roomCounts) {
-            for (const [time, messageCount] of roomCountsForRoom) {
-                counts.set(time, (counts.get(time) || 0) + messageCount)
-            }
-        }
-        return Array.from(counts, ([time, messageCount]) => ({ time, messageCount }))
-            .sort((left, right) => left.time - right.time)
-            .slice(0, Math.max(1, Math.trunc(limit)))
-    }
-
-    private async countSearchMessages(): Promise<number> {
-        const rooms = await this.getSearchRooms()
-        const counts = await Promise.all(
-            rooms.map((room) => this.redis.zcount(this.roomMessageListKey(Number(room.roomId)), '(0', '+inf')),
-        )
-        return counts.reduce((total, count) => total + Number(count || 0), 0)
-    }
-
-    private async syncSearchIndex(messages: Message[]): Promise<void> {
-        await this.searchIndex.syncMessages(messages)
-    }
-
-    private async migrateLegacyAtBatch(times: number[]): Promise<boolean> {
-        const syncGeneration = await this.searchIndex.getSyncGeneration()
-        const roomMessages = await this.loadSearchMessageGroupsByTimes(times)
-        const pipeline = this.redis.pipeline()
-        let operationCount = 0
-        for (const { roomId, messages } of roomMessages) {
-            for (const message of messages) {
-                const migrated = tryMigrateLegacyAtMessage(message)
-                if (!migrated || migrated.content === String(message.content ?? '')) continue
-                const migratedMessage = { ...message, content: migrated.content } as any
-                const mutableMessage = message as any
-                if (migrated.mediaChanged) {
-                    if (Object.prototype.hasOwnProperty.call(message, 'file')) migratedMessage.file = migrated.file
-                    if (Object.prototype.hasOwnProperty.call(message, 'files')) migratedMessage.files = migrated.files
-                }
-                pipeline.hset(this.roomMessageKey(roomId), String(message._id), JSON.stringify(migratedMessage))
-                message.content = migrated.content
-                if (migrated.mediaChanged) {
-                    if (Object.prototype.hasOwnProperty.call(message, 'file')) mutableMessage.file = migrated.file
-                    if (Object.prototype.hasOwnProperty.call(message, 'files')) mutableMessage.files = migrated.files
-                }
-                operationCount++
-            }
-        }
-        if (operationCount) {
-            const results = await pipeline.exec()
-            const failed = results?.find(([error]) => Boolean(error))
-            if (failed?.[0]) throw failed[0]
-        }
-        if (syncGeneration !== null) {
-            const completeTimeGroups = roomMessages.flatMap(({ roomId, messages }) =>
-                messages.map((message) => ({
-                    time: message.time,
-                    content: message.content,
-                    roomId,
-                    senderId: message.senderId,
-                })),
-            )
-            await this.searchIndex.syncMessages(completeTimeGroups, syncGeneration)
-            return true
-        }
-        return false
-    }
-
-    private metadataKey(): string {
-        return `${this.qid}:metadata`
-    }
-
-    private scheduleLegacyAtMigration(): void {
-        if (!this.redis || this.closed || this.legacyAtMigrationStarted) return
-        this.legacyAtMigrationStarted = true
-        this.legacyAtMigrationPromise = new Promise<void>((resolve) => setImmediate(resolve))
-            .then(() => this.migrateLegacyAtMessages())
-            .catch((error) => {
-                if (this.closed) return
-                console.error('Failed to migrate legacy At messages in Redis', error)
-                this.reportUpgradeProgress({ active: false, step: 0, total: 0, message: '' })
-            })
-    }
-
-    private async migrateLegacyAtMessages(): Promise<void> {
-        if (this.closed || !this.redis) return
-        await runLegacyAtMigration({
-            searchIndex: this.searchIndex,
-            isClosed: () => this.closed,
-            hasCompleted: async () =>
-                (await this.redis.hget(this.metadataKey(), legacyAtMetadataName)) === legacyAtMigrationVersion,
-            migrateBatch: (times) => this.migrateLegacyAtBatch(times),
-            markCompleted: async () => {
-                await this.redis.hset(this.metadataKey(), legacyAtMetadataName, legacyAtMigrationVersion)
-            },
-            reportProgress: (progress) => this.reportUpgradeProgress(progress),
-        })
     }
 
     private async insertMessages(roomId: number, messages: Message[]): Promise<Message[]> {
@@ -856,5 +600,108 @@ export default class RedisStorageProvider implements StorageProvider {
         const room = await this.redis.hget(`${this.qid}:rooms:rooms`, keyAry[0])
         const pRoom = JSON.parse(room) as Room
         return pRoom
+    }
+    private async scanLegacyAtRoom(roomId: number): Promise<Array<{ time: number; message: Message }>> {
+        const key = this.roomMessageKey(roomId)
+        const all = await this.redis.hgetall(key)
+        const matches: Array<{ time: number; message: Message }> = []
+        for (const raw of Object.values(all)) {
+            if (!raw) continue
+            try {
+                const message = JSON.parse(raw) as Message
+                if (typeof message.content !== 'string' || !message.content.includes(legacyAtSearchKeyword)) continue
+                const time = Math.trunc(Number(message.time))
+                if (time > 0) matches.push({ time, message })
+            } catch {
+                // 忽略无法解析的异常记录
+            }
+        }
+        return matches
+    }
+
+    private async findLegacyAtTimes(maxTime: number | undefined, limit: number): Promise<number[]> {
+        const rooms = await this.getAllRooms()
+        const times = new Set<number>()
+        for (const room of rooms) {
+            const matches = await this.scanLegacyAtRoom(Number(room.roomId))
+            for (const { time } of matches) {
+                if (maxTime === undefined || time < maxTime) times.add(time)
+            }
+        }
+        return Array.from(times)
+            .sort((left, right) => right - left)
+            .slice(0, Math.max(1, Math.trunc(limit)))
+    }
+
+    private async countLegacyAtMessages(): Promise<number | null> {
+        const rooms = await this.getAllRooms()
+        let total = 0
+        for (const room of rooms) {
+            total += (await this.scanLegacyAtRoom(Number(room.roomId))).length
+        }
+        return total
+    }
+
+    private async migrateLegacyAtBatch(times: number[]): Promise<boolean> {
+        const timeSet = new Set(times.map((time) => Math.trunc(Number(time))))
+        const rooms = await this.getAllRooms()
+        for (const room of rooms) {
+            const roomId = Number(room.roomId)
+            const key = this.roomMessageKey(roomId)
+            const all = await this.redis.hgetall(key)
+            const pipeline = this.redis.pipeline()
+            for (const raw of Object.values(all)) {
+                if (!raw) continue
+                try {
+                    const message = JSON.parse(raw) as Message
+                    const time = Math.trunc(Number(message.time))
+                    if (!timeSet.has(time)) continue
+                    if (typeof message.content !== 'string' || !message.content.includes(legacyAtSearchKeyword))
+                        continue
+                    const migrated = tryMigrateLegacyAtMessage(message)
+                    if (!migrated || migrated.content === message.content) continue
+                    const migratedMessage = { ...message, content: migrated.content } as any
+                    if (migrated.mediaChanged) {
+                        if (message.file !== undefined) migratedMessage.file = migrated.file
+                        if (message.files !== undefined) migratedMessage.files = migrated.files
+                    }
+                    pipeline.hset(key, String(message._id), JSON.stringify(migratedMessage))
+                } catch {
+                    // 忽略无法解析的异常记录
+                }
+            }
+            if (pipeline.length) await pipeline.exec()
+        }
+        return true
+    }
+
+    private scheduleLegacyAtMigration(): void {
+        if (!this.redis || this.closed || this.legacyAtMigrationStarted) return
+        this.legacyAtMigrationStarted = true
+        this.legacyAtMigrationPromise = new Promise<void>((resolve) => setImmediate(resolve))
+            .then(() => this.migrateLegacyAtMessages())
+            .catch((error) => {
+                if (this.closed) return
+                console.error('Failed to migrate legacy At messages in Redis', error)
+                this.onUpgradeProgress?.({ active: false, step: 0, total: 0, message: '' })
+            })
+    }
+
+    private async migrateLegacyAtMessages(): Promise<void> {
+        if (this.closed || !this.redis) return
+        await runLegacyAtMigration({
+            isClosed: () => this.closed,
+            hasCompleted: async () => {
+                const value = await this.redis.hget(`${this.qid}:meta`, legacyAtMetadataName)
+                return String(value || '') === legacyAtMigrationVersion
+            },
+            countLegacyAt: () => this.countLegacyAtMessages(),
+            findLegacyAtTimes: (maxTime, limit) => this.findLegacyAtTimes(maxTime, limit),
+            migrateBatch: (times) => this.migrateLegacyAtBatch(times),
+            markCompleted: async () => {
+                await this.redis.hset(`${this.qid}:meta`, legacyAtMetadataName, legacyAtMigrationVersion)
+            },
+            reportProgress: (progress) => this.onUpgradeProgress?.(progress),
+        })
     }
 }

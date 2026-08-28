@@ -12,6 +12,7 @@ import MessagePageOptions, { MessageCursor } from '@icalingua/types/MessagePage'
 import StorageProvider from '@icalingua/types/StorageProvider'
 import { escapeSearchLikePattern, normalizeSearchText } from './MessageSearchIndex'
 import {
+    legacyAtSearchKeyword,
     legacyAtMetadataName,
     legacyAtMigrationVersion,
     runLegacyAtMigration,
@@ -59,47 +60,16 @@ interface PgMyOpt {
     password: string
     database: string
     dataPath?: never
-    searchDataPath?: string
 }
 
 /** SQLite 存放 DB 文件需要的信息的类型定义 */
 interface SQLiteOpt {
     dataPath: string
-    searchDataPath?: string
     host?: never
     user?: never
     password?: never
     database?: never
 }
-
-interface MessageSearchIndex {
-    readonly isReady: boolean
-    onReady?: () => void
-    open(): Promise<void>
-    close(): Promise<void>
-    validate(): Promise<void>
-    getSyncGeneration?(): Promise<number | null>
-    syncMessages(messages: SQLiteSearchMessage[], expectedGeneration?: number): Promise<void>
-    requestRebuild(times?: number | number[]): Promise<void>
-    searchTimes(keyword: string, options: SQLiteMessageSearchTimesOptions): Promise<number[] | null>
-    countTimes(keyword: string): Promise<number | null>
-}
-
-export type MessageSearchIndexFactory = (
-    filePath: string,
-    callbacks: SQLiteMessageSearchIndexCallbacks,
-    errorHandle: (error: unknown) => void,
-) => MessageSearchIndex
-
-const createMessageSearchIndexWorker: MessageSearchIndexFactory = (filePath, callbacks, errorHandle) =>
-    new SQLiteMessageSearchIndexWorker(filePath, callbacks, errorHandle)
-
-// Move larger pages across the Worker boundary, then split the source lookup
-// below the conservative 900-parameter budget used by WHERE IN. FTS writes are
-// still independently chunked by SQLiteMessageSearchIndex.
-const sqlSearchReadBatchSize = 800
-const sqlSearchBuildBatchSize = 4000
-const sqlSearchValidationBatchSize = 4000
 const sqlMessageWriteBatchSize = 200
 const messageMetadataTable = 'dbMetadata'
 
@@ -127,7 +97,6 @@ export default class SQLStorageProvider implements StorageProvider {
     /** 数据库升级进度回调，参数：(当前步骤, 总步骤, 描述) */
     onUpgradeProgress?: (progress: DatabaseUpgradeProgress) => void
     private qid: string
-    private searchIndex: MessageSearchIndex
     private legacyAtMigrationStarted = false
     private legacyAtMigrationPromise: Promise<void> | null = null
     private closed = false
@@ -216,20 +185,6 @@ export default class SQLStorageProvider implements StorageProvider {
             default:
                 break
         }
-        const searchDataPath =
-            (connectOpt as any).searchDataPath || (connectOpt as any).dataPath || path.join(process.cwd(), 'data')
-        const searchDbPath = path.join(searchDataPath, 'databases', `${this.qid}_search.db`)
-        this.searchIndex = (searchIndexFactory || createMessageSearchIndexWorker)(
-            searchDbPath,
-            {
-                ...createSQLiteMessageSearchSourceCallbacks((request) => this.readMessageSearchSource(request)),
-                reportProgress: (progress) => this.reportUpgradeProgress(progress),
-                buildBatchSize: sqlSearchBuildBatchSize,
-                validationBatchSize: sqlSearchValidationBatchSize,
-            },
-            this.errorHandle as (error: unknown) => void,
-        )
-        this.searchIndex.onReady = () => this.scheduleLegacyAtMigration()
     }
 
     /** 私有方法，将 icalingua 的 room 转换成适合放在数据库里的格式 */
@@ -490,66 +445,6 @@ export default class SQLStorageProvider implements StorageProvider {
         }
     }
 
-    private async loadSearchTimes(afterTime: number, limit: number): Promise<number[]> {
-        const rows = await this.db<MessageInSQLDB>('messages')
-            .distinct('time')
-            .where('time', '>', Math.trunc(afterTime || 0))
-            .orderBy('time', 'asc')
-            .limit(Math.max(1, Math.trunc(limit)))
-        return rows.map((row: any) => Math.trunc(Number(row.time))).filter((time) => time > 0)
-    }
-
-    private async loadSearchMessagesByTimes(times: number[]): Promise<SQLiteSearchMessage[]> {
-        if (!times.length) return []
-        const messages: SQLiteSearchMessage[] = []
-        for (const batchTimes of lodash.chunk(times, sqlSearchReadBatchSize)) {
-            messages.push(
-                ...(await this.db<MessageInSQLDB>('messages')
-                    .select('time', 'content', 'roomId', 'senderId')
-                    .whereIn('time', batchTimes)
-                    .where('time', '>', 0)),
-            )
-        }
-        return messages
-    }
-
-    private async loadSearchTimeCounts(afterTime: number, limit: number): Promise<SQLiteSearchTimeCount[]> {
-        const rows = await this.db('messages')
-            .select('time')
-            .count({ messageCount: '*' })
-            .where('time', '>', Math.trunc(afterTime || 0))
-            .groupBy('time')
-            .orderBy('time', 'asc')
-            .limit(Math.max(1, Math.trunc(limit)))
-        return rows.map((row: any) => ({
-            time: Math.trunc(Number(row.time)),
-            messageCount: Math.max(0, Number(row.messageCount || 0)),
-        }))
-    }
-
-    private async countSearchMessages(): Promise<number> {
-        const result: any = await this.db('messages').where('time', '>', 0).count({ count: '*' }).first()
-        return Number(result?.count || Object.values(result || {})[0] || 0)
-    }
-
-    /** Internal Worker RPC used only to feed the disposable SQLite FTS sidecar. */
-    async readMessageSearchSource(request: SQLiteMessageSearchSourceRequest): Promise<SQLiteMessageSearchSourceResult> {
-        switch (request.operation) {
-            case 'loadTimes':
-                return this.loadSearchTimes(request.afterTime, request.limit)
-            case 'loadMessagesByTimes':
-                return this.loadSearchMessagesByTimes(request.times)
-            case 'loadMessageTimeCounts':
-                return this.loadSearchTimeCounts(request.afterTime, request.limit)
-            case 'countMessages':
-                return this.countSearchMessages()
-        }
-    }
-
-    private async ensureMessageSearchSchema(): Promise<void> {
-        await this.searchIndex.open()
-    }
-
     private async migrateLegacyAtBatch(times: number[]): Promise<void> {
         const rows = await this.db<MessageInSQLDB>('messages')
             .whereIn('time', times)
@@ -585,6 +480,27 @@ export default class SQLStorageProvider implements StorageProvider {
         })
     }
 
+    private async countLegacyAtMessages(): Promise<number | null> {
+        const result: any = await this.db('messages')
+            .where('content', 'like', `%${escapeSearchLikePattern(legacyAtSearchKeyword)}%`)
+            .where('time', '>', 0)
+            .count({ count: '*' })
+            .first()
+        return Number(result?.count || Object.values(result || {})[0] || 0)
+    }
+
+    private async findLegacyAtTimes(maxTime: number | undefined, limit: number): Promise<number[]> {
+        let query = this.db('messages')
+            .distinct('time')
+            .where('content', 'like', `%${escapeSearchLikePattern(legacyAtSearchKeyword)}%`)
+            .where('time', '>', 0)
+            .orderBy('time', 'desc')
+            .limit(Math.max(1, Math.trunc(limit)))
+        if (maxTime !== undefined) query = query.where('time', '<', maxTime)
+        const rows = await query
+        return rows.map((row: any) => Math.trunc(Number(row.time))).filter((time) => time > 0)
+    }
+
     private scheduleLegacyAtMigration(): void {
         if (this.closed || this.legacyAtMigrationStarted) return
         this.legacyAtMigrationStarted = true
@@ -610,12 +526,13 @@ export default class SQLStorageProvider implements StorageProvider {
         if (this.closed) return
 
         await runLegacyAtMigration({
-            searchIndex: this.searchIndex,
             isClosed: () => this.closed,
             hasCompleted: async () => {
                 const metadata = await this.db(messageMetadataTable).where('name', legacyAtMetadataName).first()
                 return String(metadata?.value || '') === legacyAtMigrationVersion
             },
+            countLegacyAt: () => this.countLegacyAtMessages(),
+            findLegacyAtTimes: (maxTime, limit) => this.findLegacyAtTimes(maxTime, limit),
             migrateBatch: (times) => this.migrateLegacyAtBatch(times),
             markCompleted: async () => {
                 await this.db(messageMetadataTable)
@@ -625,18 +542,6 @@ export default class SQLStorageProvider implements StorageProvider {
             },
             reportProgress: (progress) => this.reportUpgradeProgress(progress),
         })
-    }
-
-    isMessageSearchIndexReady(): boolean {
-        return this.searchIndex?.isReady === true
-    }
-
-    async validateMessageSearchIndex(): Promise<void> {
-        await this.searchIndex?.validate()
-    }
-
-    async searchMessageTimes(keyword: string, options: SQLiteMessageSearchTimesOptions): Promise<number[] | null> {
-        return (await this.searchIndex?.searchTimes(keyword, options)) ?? null
     }
 
     /** 实现 {@link StorageProvider} 类的 connect 方法。
@@ -686,6 +591,7 @@ export default class SQLStorageProvider implements StorageProvider {
                     table.string('atMessageId').nullable()
                     table.boolean('autoDownload').nullable()
                     table.string('downloadPath').nullable()
+                    table.index(['unreadCount', 'priority', 'utime'])
                 })
             }
 
@@ -776,48 +682,14 @@ export default class SQLStorageProvider implements StorageProvider {
                 await this.updateDB(dbVersion[0].dbVersion)
             }
 
+            this.scheduleLegacyAtMigration()
+
             // 删除异常的聊天房间
             await this.db(`rooms`).whereNull('roomId').delete()
             // 删除roomId为0的房间
             await this.db(`rooms`).where('roomId', '=', '0').delete()
-
-            // PostgreSQL 专用：为 messages.content 建立 pg_trgm GIN 索引，加速 %LIKE% 子串搜索
-            if (this.type === 'pg') await this.ensureTrgmSearchIndex()
         } catch (e) {
             this.errorHandle(e)
-        }
-    }
-
-    /** PostgreSQL 专用：为 `messages.content` 建立 pg_trgm GIN 索引，加速 `LIKE '%关键字%'` 子串搜索。
-     *
-     * 幂等（IF NOT EXISTS），可重复执行，新库/旧库都覆盖。依赖服务器端 contrib 模块 pg_trgm：
-     * - PG 13+ 中 `pg_trgm` 是 trusted extension，数据库 owner 即可 `CREATE EXTENSION`；
-     * - 必须显式装进 `public` 并限定 `public.gin_trgm_ops`：本应用的 search_path 是
-     *   `[eqq<qid>, public]`，若不指定 SCHEMA，`CREATE EXTENSION` 会默认装进第一个有效
-     *   schema（即当次登录账号的 `eqq<qid>`）。换号登录后该 schema 不在 search_path 里，
-     *   `gin_trgm_ops` 就解析不到，报 `operator class "gin_trgm_ops" does not exist`。
-     *   统一装进 `public` 可跨账号复用，再显式限定操作符类名，不再依赖 search_path 解析。
-     * - 若当前用户无权限或服务器未安装该模块，则静默降级为全表扫描并记录警告，不影响连接。
-     */
-    private async ensureTrgmSearchIndex(): Promise<void> {
-        try {
-            // 显式装到 public，避免默认装进当次账号的 eqq<qid> schema
-            await this.db.raw('CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public')
-
-            // 兼容历史版本：若扩展之前已被装进其它 schema（例如旧的 eqq<qid>），尝试迁回 public
-            try {
-                await this.db.raw('ALTER EXTENSION pg_trgm SET SCHEMA public')
-            } catch (e) {
-                // 无扩展所有者权限时忽略，继续尝试建索引
-            }
-
-            // 限定 public.gin_trgm_ops，避免依赖 search_path 对 operator class 的解析
-            await this.db.raw(
-                'CREATE INDEX IF NOT EXISTS messages_content_trgm_idx ' +
-                    'ON messages USING gin (content public.gin_trgm_ops)',
-            )
-        } catch (e) {
-            console.warn('[SQLStorageProvider] pg_trgm 不可用，消息搜索将退回全表扫描：', e)
         }
     }
 
@@ -1054,6 +926,7 @@ export default class SQLStorageProvider implements StorageProvider {
      */
     async updateMessage(roomId: number, messageId: string | number, message: Partial<Message>): Promise<any> {
         try {
+            const current = await this.db<Message>('messages').where('_id', '=', `${messageId}`).first()
             await this.db<Message>('messages').where('_id', '=', `${messageId}`).update(this.msgConToDB(message))
         } catch (e) {
             this.errorHandle(e)
@@ -1067,6 +940,7 @@ export default class SQLStorageProvider implements StorageProvider {
      */
     async replaceMessage(roomId: number, messageId: string | number, message: Message): Promise<any> {
         try {
+            const current = await this.db<Message>('messages').where('_id', '=', `${messageId}`).first()
             await this.db<Message>('messages')
                 .where('_id', '=', `${messageId}`)
                 .update(this.msgConToDB(message, roomId))
@@ -1321,7 +1195,6 @@ export default class SQLStorageProvider implements StorageProvider {
         this.closed = true
         try {
             if (this.legacyAtMigrationPromise) await this.legacyAtMigrationPromise
-            if (this.searchIndex) await this.searchIndex.close()
             if (this.db) {
                 await this.db.destroy()
             }

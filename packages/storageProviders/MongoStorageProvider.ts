@@ -4,16 +4,17 @@ import Room from '@icalingua/types/Room'
 import ChatGroup from '@icalingua/types/ChatGroup'
 import MessagePageOptions, { MessageCursor } from '@icalingua/types/MessagePage'
 import StorageProvider from '@icalingua/types/StorageProvider'
+import DatabaseUpgradeProgress from '@icalingua/types/DatabaseUpgradeProgress'
 import { Db, MongoClient } from 'mongodb'
-import path from 'path'
+import { normalizeSearchText } from './MessageSearchIndex'
+import { messageIdTime, messageIdsEquivalent } from './MessageId'
 import {
     legacyAtMetadataName,
     legacyAtMigrationVersion,
+    legacyAtSearchKeyword,
     runLegacyAtMigration,
     tryMigrateLegacyAtMessage,
 } from './LegacyAtMigration'
-import { normalizeSearchText } from './MessageSearchIndex'
-import { messageIdTime, messageIdsEquivalent } from './MessageId'
 
 const mongoSearchReadConcurrency = 8
 
@@ -36,92 +37,19 @@ const mapWithConcurrency = async <T, R>(
     return results
 }
 
-const mapWithConcurrencyAndYield = async <T, R>(
-    values: T[],
-    concurrency: number,
-    callback: (value: T, index: number) => Promise<R>,
-): Promise<R[]> => {
-    const results: R[] = []
-    const batchSize = Math.max(1, Math.trunc(concurrency))
-    for (let offset = 0; offset < values.length; offset += batchSize) {
-        results.push(
-            ...(await Promise.all(
-                values.slice(offset, offset + batchSize).map((value, index) => callback(value, offset + index)),
-            )),
-        )
-        if (offset + batchSize < values.length) await new Promise<void>((resolve) => setImmediate(resolve))
-    }
-    return results
-}
-
-const pushTimeHeap = (heap: MongoTimeHeapEntry[], entry: MongoTimeHeapEntry): void => {
-    heap.push(entry)
-    let index = heap.length - 1
-    while (index > 0) {
-        const parent = Math.floor((index - 1) / 2)
-        if (heap[parent].time <= entry.time) break
-        heap[index] = heap[parent]
-        index = parent
-    }
-    heap[index] = entry
-}
-
-const popTimeHeap = (heap: MongoTimeHeapEntry[]): MongoTimeHeapEntry | undefined => {
-    if (!heap.length) return undefined
-    const first = heap[0]
-    const last = heap.pop()
-    if (!heap.length || !last) return first
-    let index = 0
-    while (true) {
-        const left = index * 2 + 1
-        if (left >= heap.length) break
-        const right = left + 1
-        const smaller = right < heap.length && heap[right].time < heap[left].time ? right : left
-        if (heap[smaller].time >= last.time) break
-        heap[index] = heap[smaller]
-        index = smaller
-    }
-    heap[index] = last
-    return first
-}
-
 export default class MongoStorageProvider implements StorageProvider {
     id: string | number
     connStr: string
     mdb: Db
     private mongoClient: MongoClient
-    private searchIndex: SQLiteMessageSearchIndexWorker
-    private searchRoomsCache: Room[] | null = null
-    private searchTimeScan: MongoTimeScanState | null = null
-    private searchTimeCountScan: MongoTimeCountScanState | null = null
-    private searchBatchRoomsByTime: Map<number, number[]> | null = null
+    onUpgradeProgress?: (progress: DatabaseUpgradeProgress) => void
     private legacyAtMigrationStarted = false
     private legacyAtMigrationPromise: Promise<void> | null = null
     private closed = false
-    onUpgradeProgress?: (progress: DatabaseUpgradeProgress) => void
 
     constructor(connStr: string, id: string | number) {
         this.id = id
         this.connStr = connStr
-        this.searchIndex = new SQLiteMessageSearchIndexWorker(
-            path.join(searchDataPath, 'databases', `eqq${id}_search.db`),
-            {
-                loadTimes: (afterTime, limit) => this.loadSearchTimes(afterTime, limit),
-                loadMessagesByTimes: (times) => this.loadSearchMessagesByTimes(times),
-                loadMessageTimeCounts: (afterTime, limit) => this.loadSearchTimeCounts(afterTime, limit),
-                countMessages: () => this.countSearchMessages(),
-                reportProgress: (progress) => this.reportUpgradeProgress(progress),
-            },
-        )
-        this.searchIndex.onReady = () => this.scheduleLegacyAtMigration()
-    }
-
-    private reportUpgradeProgress(progress: DatabaseUpgradeProgress): void {
-        try {
-            this.onUpgradeProgress?.(progress)
-        } catch (error) {
-            console.error(error)
-        }
     }
 
     removeIgnoredChat(id: number): Promise<any> {
@@ -151,10 +79,6 @@ export default class MongoStorageProvider implements StorageProvider {
     }
 
     async connect(): Promise<void> {
-        this.closed = false
-        this.searchRoomsCache = null
-        this.searchTimeScan = null
-        this.searchBatchRoomsByTime = null
         this.mongoClient = await MongoClient.connect(this.connStr)
         this.mdb = this.mongoClient.db('eqq' + this.id)
         await this.mdb.collection('rooms').createIndex('roomId', {
@@ -177,6 +101,7 @@ export default class MongoStorageProvider implements StorageProvider {
             background: true,
             unique: true,
         })
+        this.scheduleLegacyAtMigration()
     }
 
     private async repairRoomAtMessageIds(rooms: Room[]): Promise<void> {
@@ -196,422 +121,9 @@ export default class MongoStorageProvider implements StorageProvider {
     async close(): Promise<void> {
         this.closed = true
         if (this.legacyAtMigrationPromise) await this.legacyAtMigrationPromise
-        await this.searchIndex.close()
-        await this.closeSearchTimeCountScan()
-        this.searchTimeScan = null
-        this.searchBatchRoomsByTime = null
-        this.searchRoomsCache = null
         if (this.mongoClient) {
             await this.mongoClient.close()
         }
-    }
-
-    isMessageSearchIndexReady(): boolean {
-        return this.searchIndex?.isReady === true
-    }
-
-    async validateMessageSearchIndex(): Promise<void> {
-        await this.searchIndex?.validate()
-    }
-
-    private async getSearchRooms(): Promise<Room[]> {
-        if (this.searchRoomsCache) return this.searchRoomsCache
-        const rooms = (await this.getAllRooms())
-            .slice()
-            .sort((left, right) => Number(left.roomId) - Number(right.roomId))
-        this.searchRoomsCache = rooms
-        return rooms
-    }
-
-    private async ensureRoomSearchTimeIndex(roomId: number): Promise<void> {
-        // FTS rebuilds scan every room by time only. Keep this narrow index and
-        // avoid making all-room cursor-index creation part of search startup.
-        await this.mdb.collection('msg' + Number(roomId)).createIndex(
-            { time: -1 },
-            {
-                background: true,
-            },
-        )
-    }
-
-    private async ensureSearchTimeIndexes(rooms: Room[]): Promise<void> {
-        const metadata = this.mdb.collection<any>(mongoSearchMetadataCollection)
-        const state = await metadata.findOne({ _id: mongoSearchTimeIndexMetadataId })
-        if (Number(state?.version || 0) >= mongoSearchTimeIndexVersion) return
-        await mapWithConcurrency(rooms, mongoSearchIndexConcurrency, async (room) => {
-            await this.ensureRoomSearchTimeIndex(Number(room.roomId))
-        })
-        await metadata.updateOne(
-            { _id: mongoSearchTimeIndexMetadataId },
-            {
-                $set: {
-                    version: mongoSearchTimeIndexVersion,
-                    updatedAt: new Date(),
-                },
-            },
-            { upsert: true },
-        )
-    }
-
-    private resetSearchTimeScan(): void {
-        this.searchTimeScan = null
-        this.searchBatchRoomsByTime = null
-    }
-
-    private async getSearchTimeScan(afterTime: number): Promise<MongoTimeScanState> {
-        const normalizedAfterTime = Math.max(0, Math.trunc(Number(afterTime || 0)))
-        if (this.searchTimeScan?.lastReturnedTime === normalizedAfterTime) return this.searchTimeScan
-        const rooms = await this.getSearchRooms()
-        this.searchBatchRoomsByTime = null
-        this.searchTimeScan = {
-            lastReturnedTime: normalizedAfterTime,
-            rooms: rooms.map((room) => ({
-                roomId: Number(room.roomId),
-                cursorTime: normalizedAfterTime,
-                bufferedTimes: [],
-                exhausted: false,
-            })),
-        }
-        return this.searchTimeScan
-    }
-
-    private async fillSearchTimeBuffer(state: MongoRoomTimeScanState, targetSize: number): Promise<void> {
-        const collection = this.mdb.collection<any>('msg' + state.roomId)
-        while (!state.exhausted && state.bufferedTimes.length < targetSize) {
-            const needed = Math.max(1, targetSize - state.bufferedTimes.length)
-            const pageSize = Math.min(mongoSearchTimePageSize, Math.max(64, needed * 2))
-            const rows = await collection
-                .find({ time: { $gt: state.cursorTime } }, { projection: { _id: 0, time: 1 } })
-                .sort({ time: 1 })
-                .limit(pageSize)
-                .toArray()
-            if (!rows.length) {
-                state.exhausted = true
-                return
-            }
-
-            let lastTime = state.cursorTime
-            for (const row of rows) {
-                const time = Math.trunc(Number(row.time))
-                if (!Number.isFinite(time) || time <= state.cursorTime) continue
-                lastTime = time
-                if (state.bufferedTimes[state.bufferedTimes.length - 1] !== time) state.bufferedTimes.push(time)
-            }
-            if (lastTime <= state.cursorTime) {
-                state.exhausted = true
-                return
-            }
-            state.cursorTime = lastTime
-            if (rows.length < pageSize) state.exhausted = true
-        }
-    }
-
-    private async loadSearchTimes(afterTime: number, limit: number): Promise<number[]> {
-        const batchSize = Math.max(1, Math.trunc(limit))
-        const scan = await this.getSearchTimeScan(afterTime)
-        await mapWithConcurrency(scan.rooms, mongoSearchReadConcurrency, async (room) => {
-            await this.fillSearchTimeBuffer(room, batchSize)
-        })
-
-        const heap: MongoTimeHeapEntry[] = []
-        for (let roomIndex = 0; roomIndex < scan.rooms.length; roomIndex++) {
-            const time = scan.rooms[roomIndex].bufferedTimes[0]
-            if (time > 0) pushTimeHeap(heap, { time, roomIndex, bufferIndex: 0 })
-        }
-        const times: number[] = []
-        const roomsByTime = new Map<number, number[]>()
-        while (heap.length) {
-            const entry = popTimeHeap(heap) as MongoTimeHeapEntry
-            const lastTime = times[times.length - 1]
-            if (times.length >= batchSize && entry.time > lastTime) break
-            if (entry.time !== lastTime) times.push(entry.time)
-            const roomId = scan.rooms[entry.roomIndex].roomId
-            const roomIds = roomsByTime.get(entry.time) || []
-            roomIds.push(roomId)
-            roomsByTime.set(entry.time, roomIds)
-            const nextBufferIndex = entry.bufferIndex + 1
-            const nextTime = scan.rooms[entry.roomIndex].bufferedTimes[nextBufferIndex]
-            if (nextTime > 0) {
-                pushTimeHeap(heap, { time: nextTime, roomIndex: entry.roomIndex, bufferIndex: nextBufferIndex })
-            }
-        }
-        if (!times.length) {
-            this.resetSearchTimeScan()
-            return []
-        }
-        const lastTime = times[times.length - 1]
-        for (const room of scan.rooms) {
-            let consumed = 0
-            while (consumed < room.bufferedTimes.length && room.bufferedTimes[consumed] <= lastTime) consumed++
-            if (consumed) room.bufferedTimes = room.bufferedTimes.slice(consumed)
-        }
-        scan.lastReturnedTime = lastTime
-        this.searchBatchRoomsByTime = roomsByTime
-        return times
-    }
-
-    private async loadSearchMessageGroupsByTimes(
-        times: number[],
-        includeMedia = false,
-    ): Promise<Array<{ roomId: number; messages: any[] }>> {
-        const normalizedTimes = Array.from(
-            new Set(times.map((time) => Math.trunc(Number(time))).filter((time) => time > 0)),
-        )
-        if (!normalizedTimes.length) return []
-        const batchRoomsByTime = this.searchBatchRoomsByTime
-        this.searchBatchRoomsByTime = null
-        const roomTimes = new Map<number, number[]>()
-        if (batchRoomsByTime && normalizedTimes.every((time) => batchRoomsByTime.has(time))) {
-            for (const time of normalizedTimes) {
-                for (const roomId of batchRoomsByTime.get(time) || []) {
-                    const values = roomTimes.get(roomId) || []
-                    values.push(time)
-                    roomTimes.set(roomId, values)
-                }
-            }
-        } else {
-            const rooms = await this.getSearchRooms()
-            for (const room of rooms) roomTimes.set(Number(room.roomId), normalizedTimes)
-        }
-        const entries = Array.from(roomTimes)
-        return mapWithConcurrencyAndYield(entries, mongoSearchReadConcurrency, async ([roomId, roomSearchTimes]) => ({
-            roomId,
-            messages: await this.mdb
-                .collection<any>('msg' + roomId)
-                .find(
-                    { time: { $in: roomSearchTimes } },
-                    {
-                        projection: {
-                            _id: 1,
-                            time: 1,
-                            content: 1,
-                            senderId: 1,
-                            ...(includeMedia ? { file: 1, files: 1 } : {}),
-                        },
-                    },
-                )
-                .toArray(),
-        }))
-    }
-
-    private async loadSearchMessagesByTimes(times: number[]): Promise<SQLiteSearchMessage[]> {
-        return (await this.loadSearchMessageGroupsByTimes(times)).flatMap(({ roomId, messages }) =>
-            messages.map((message) => ({
-                time: message.time,
-                content: message.content,
-                roomId,
-                senderId: message.senderId,
-            })),
-        )
-    }
-
-    private async closeSearchTimeCountScan(): Promise<void> {
-        this.searchTimeCountScan = null
-    }
-
-    private async getSearchTimeCountScan(afterTime: number): Promise<MongoTimeCountScanState> {
-        const normalizedAfterTime = Math.max(0, Math.trunc(Number(afterTime || 0)))
-        if (this.searchTimeCountScan?.lastReturnedTime === normalizedAfterTime) return this.searchTimeCountScan
-        await this.closeSearchTimeCountScan()
-        const rooms = await this.getSearchRooms()
-        this.searchTimeCountScan = {
-            lastReturnedTime: normalizedAfterTime,
-            rooms: rooms.map((room) => ({
-                roomId: Number(room.roomId),
-                cursorTime: normalizedAfterTime,
-                bufferedCounts: [],
-                exhausted: false,
-            })),
-        }
-        return this.searchTimeCountScan
-    }
-
-    private async fillSearchTimeCountBuffer(state: MongoRoomTimeCountScanState, targetSize: number): Promise<void> {
-        while (!state.exhausted && state.bufferedCounts.length < targetSize) {
-            const cursor = this.mdb
-                .collection<any>('msg' + state.roomId)
-                .find({ time: { $gt: state.cursorTime } }, { projection: { _id: 0, time: 1 } })
-                .sort({ time: 1 })
-                .batchSize(mongoSearchTimePageSize)
-            let currentTime: number | null = null
-            let currentCount = 0
-            try {
-                while (state.bufferedCounts.length < targetSize) {
-                    const row = await cursor.next()
-                    if (!row) {
-                        if (currentTime !== null) {
-                            state.bufferedCounts.push({ time: currentTime, messageCount: currentCount })
-                            state.cursorTime = currentTime
-                        }
-                        state.exhausted = true
-                        break
-                    }
-                    const time = Math.trunc(Number(row.time))
-                    if (!Number.isFinite(time) || time <= state.cursorTime) continue
-                    if (currentTime === null) {
-                        currentTime = time
-                        currentCount = 1
-                    } else if (currentTime === time) {
-                        currentCount++
-                    } else {
-                        state.bufferedCounts.push({ time: currentTime, messageCount: currentCount })
-                        state.cursorTime = currentTime
-                        if (state.bufferedCounts.length >= targetSize) break
-                        currentTime = time
-                        currentCount = 1
-                    }
-                }
-            } finally {
-                await cursor.close().catch(() => undefined)
-            }
-        }
-    }
-
-    private async loadSearchTimeCounts(afterTime: number, limit: number): Promise<SQLiteSearchTimeCount[]> {
-        const batchSize = Math.max(1, Math.trunc(limit))
-        const scan = await this.getSearchTimeCountScan(afterTime)
-        await mapWithConcurrency(scan.rooms, mongoSearchReadConcurrency, async (room) => {
-            await this.fillSearchTimeCountBuffer(room, batchSize)
-        })
-
-        const heap: MongoTimeHeapEntry[] = []
-        for (let roomIndex = 0; roomIndex < scan.rooms.length; roomIndex++) {
-            const time = scan.rooms[roomIndex].bufferedCounts[0]?.time
-            if (time > 0) pushTimeHeap(heap, { time, roomIndex, bufferIndex: 0 })
-        }
-        const counts: SQLiteSearchTimeCount[] = []
-        while (heap.length) {
-            const entry = popTimeHeap(heap) as MongoTimeHeapEntry
-            const last = counts[counts.length - 1]
-            if (counts.length >= batchSize && entry.time > last.time) break
-            const roomCount = scan.rooms[entry.roomIndex].bufferedCounts[entry.bufferIndex]
-            if (last?.time === entry.time) last.messageCount += roomCount.messageCount
-            else counts.push({ time: entry.time, messageCount: roomCount.messageCount })
-            const nextBufferIndex = entry.bufferIndex + 1
-            const nextTime = scan.rooms[entry.roomIndex].bufferedCounts[nextBufferIndex]?.time
-            if (nextTime > 0) {
-                pushTimeHeap(heap, { time: nextTime, roomIndex: entry.roomIndex, bufferIndex: nextBufferIndex })
-            }
-        }
-        if (!counts.length) {
-            await this.closeSearchTimeCountScan()
-            return []
-        }
-        const lastTime = counts[counts.length - 1].time
-        for (const room of scan.rooms) {
-            let consumed = 0
-            while (consumed < room.bufferedCounts.length && room.bufferedCounts[consumed].time <= lastTime) consumed++
-            if (consumed) room.bufferedCounts = room.bufferedCounts.slice(consumed)
-        }
-        scan.lastReturnedTime = lastTime
-        return counts
-    }
-
-    private async countSearchMessages(): Promise<number> {
-        const rooms = await this.getSearchRooms()
-        // This value is used only as a progress denominator. An exact filtered
-        // count scans every time index before the real build even starts.
-        const counts = await mapWithConcurrency(rooms, mongoSearchReadConcurrency, async (room) =>
-            this.mdb.collection<any>('msg' + Number(room.roomId)).estimatedDocumentCount(),
-        )
-        return counts.reduce((total, count) => total + Number(count || 0), 0)
-    }
-
-    private async syncSearchIndex(messages: Message[]): Promise<void> {
-        await this.searchIndex.syncMessages(messages)
-    }
-
-    private async migrateLegacyAtBatch(times: number[]): Promise<boolean> {
-        const syncGeneration = await this.searchIndex.getSyncGeneration()
-        const messageGroups = await this.loadSearchMessageGroupsByTimes(times, true)
-        let completeTimeGroupsReliable = syncGeneration !== null
-        await mapWithConcurrencyAndYield(messageGroups, mongoSearchReadConcurrency, async ({ roomId, messages }) => {
-            const collection = this.mdb.collection<any>('msg' + roomId)
-            const migratedMessages = new Map<string, ReturnType<typeof tryMigrateLegacyAtMessage>>()
-            const operations = messages
-                .map((message) => {
-                    const migrated = tryMigrateLegacyAtMessage(message)
-                    if (!message._id || !migrated || migrated.content === String(message.content ?? '')) return null
-                    const messageId = String(message._id)
-                    migratedMessages.set(messageId, migrated)
-                    const update: Record<string, unknown> = { content: migrated.content }
-                    if (migrated.mediaChanged) {
-                        if (Object.prototype.hasOwnProperty.call(message, 'file')) update.file = migrated.file
-                        if (Object.prototype.hasOwnProperty.call(message, 'files')) update.files = migrated.files
-                    }
-                    return {
-                        updateOne: {
-                            filter: { _id: message._id, content: message.content },
-                            update: { $set: update },
-                        },
-                    }
-                })
-                .filter((operation): operation is NonNullable<typeof operation> => operation !== null)
-            if (operations.length) {
-                const result = await collection.bulkWrite(operations, { ordered: false })
-                if (typeof result?.modifiedCount === 'number' && result.modifiedCount !== operations.length) {
-                    completeTimeGroupsReliable = false
-                }
-            }
-            if (completeTimeGroupsReliable) {
-                for (const message of messages) {
-                    const migrated = migratedMessages.get(String(message._id))
-                    if (!migrated) continue
-                    message.content = migrated.content
-                    if (migrated.mediaChanged) {
-                        if (Object.prototype.hasOwnProperty.call(message, 'file')) message.file = migrated.file
-                        if (Object.prototype.hasOwnProperty.call(message, 'files')) message.files = migrated.files
-                    }
-                }
-            }
-        })
-        if (completeTimeGroupsReliable && syncGeneration !== null) {
-            const completeTimeGroups = messageGroups.flatMap(({ roomId, messages }) =>
-                messages.map((message) => ({
-                    time: message.time,
-                    content: message.content,
-                    roomId,
-                    senderId: message.senderId,
-                })),
-            )
-            await this.searchIndex.syncMessages(completeTimeGroups, syncGeneration)
-            return true
-        }
-        return false
-    }
-
-    private scheduleLegacyAtMigration(): void {
-        if (!this.mdb || this.closed || this.legacyAtMigrationStarted) return
-        this.legacyAtMigrationStarted = true
-        this.legacyAtMigrationPromise = new Promise<void>((resolve) => setImmediate(resolve))
-            .then(() => this.migrateLegacyAtMessages())
-            .catch((error) => {
-                if (this.closed) return
-                console.error('Failed to migrate legacy At messages in MongoDB', error)
-                this.reportUpgradeProgress({ active: false, step: 0, total: 0, message: '' })
-            })
-    }
-
-    private async migrateLegacyAtMessages(): Promise<void> {
-        if (this.closed || !this.mdb) return
-        const metadata = this.mdb.collection<any>(mongoSearchMetadataCollection)
-        await runLegacyAtMigration({
-            searchIndex: this.searchIndex,
-            isClosed: () => this.closed,
-            hasCompleted: async () => {
-                const state = await metadata.findOne({ _id: legacyAtMetadataName })
-                return String(state?.value || '') === legacyAtMigrationVersion
-            },
-            migrateBatch: (times) => this.migrateLegacyAtBatch(times),
-            markCompleted: async () => {
-                await metadata.updateOne(
-                    { _id: legacyAtMetadataName },
-                    { $set: { value: legacyAtMigrationVersion, updatedAt: new Date() } },
-                    { upsert: true },
-                )
-            },
-            reportProgress: (progress) => this.reportUpgradeProgress(progress),
-        })
     }
 
     async addMessage(roomId: number, message: Message): Promise<any> {
@@ -1032,5 +544,103 @@ export default class MongoStorageProvider implements StorageProvider {
 
     async isChatIgnored(id: number): Promise<boolean> {
         return !!(await this.mdb.collection('ignoredChats').findOne({ id }))
+    }
+    private async findLegacyAtTimes(maxTime: number | undefined, limit: number): Promise<number[]> {
+        const found = new Map<number, true>()
+        const rooms = await this.getAllRooms()
+        for (const room of rooms) {
+            const collection = this.mdb.collection<any>('msg' + Number(room.roomId))
+            const query: any = { content: { $regex: legacyAtSearchKeyword } }
+            if (maxTime !== undefined) query.time = { $lt: maxTime }
+            const docs = await collection
+                .find(query, { projection: { _id: 0, time: 1 } })
+                .sort({ time: -1 })
+                .limit(Math.max(1, Math.trunc(limit)))
+                .toArray()
+            for (const doc of docs) {
+                const time = Math.trunc(Number(doc.time))
+                if (time > 0) found.set(time, true)
+            }
+        }
+        return Array.from(found.keys())
+            .sort((left, right) => right - left)
+            .slice(0, Math.max(1, Math.trunc(limit)))
+    }
+
+    private async countLegacyAtMessages(): Promise<number | null> {
+        const rooms = await this.getAllRooms()
+        let total = 0
+        for (const room of rooms) {
+            total += await this.mdb
+                .collection<any>('msg' + Number(room.roomId))
+                .countDocuments({ content: { $regex: legacyAtSearchKeyword } })
+        }
+        return total
+    }
+
+    private async migrateLegacyAtBatch(times: number[]): Promise<boolean> {
+        const rooms = await this.getAllRooms()
+        for (const room of rooms) {
+            const collection = this.mdb.collection<any>('msg' + Number(room.roomId))
+            const docs = await collection
+                .find({ time: { $in: times } }, { projection: { content: 1, file: 1, files: 1 } })
+                .toArray()
+            const operations = docs
+                .map((message) => {
+                    const migrated = tryMigrateLegacyAtMessage(message)
+                    if (!message._id || !migrated || migrated.content === String(message.content ?? '')) return null
+                    const update: Record<string, unknown> = { content: migrated.content }
+                    if (migrated.mediaChanged) {
+                        if (message.file !== undefined) update.file = migrated.file
+                        if (message.files !== undefined) update.files = migrated.files
+                    }
+                    return {
+                        updateOne: {
+                            filter: { _id: message._id, content: message.content },
+                            update: { $set: update },
+                        },
+                    }
+                })
+                .filter((operation): operation is NonNullable<typeof operation> => operation !== null)
+            if (operations.length) {
+                await collection.bulkWrite(operations, { ordered: false })
+            }
+        }
+        return true
+    }
+
+    private scheduleLegacyAtMigration(): void {
+        if (!this.mdb || this.closed || this.legacyAtMigrationStarted) return
+        this.legacyAtMigrationStarted = true
+        this.legacyAtMigrationPromise = new Promise<void>((resolve) => setImmediate(resolve))
+            .then(() => this.migrateLegacyAtMessages())
+            .catch((error) => {
+                if (this.closed) return
+                console.error('Failed to migrate legacy At messages in MongoDB', error)
+                this.onUpgradeProgress?.({ active: false, step: 0, total: 0, message: '' })
+            })
+    }
+
+    private async migrateLegacyAtMessages(): Promise<void> {
+        if (this.closed || !this.mdb) return
+        const metadata = this.mdb.collection<any>('meta')
+        await runLegacyAtMigration({
+            isClosed: () => this.closed,
+            hasCompleted: async () => {
+                const state = await metadata.findOne({ _id: legacyAtMetadataName })
+                return String(state?.value || '') === legacyAtMigrationVersion
+            },
+            countLegacyAt: () => this.countLegacyAtMessages(),
+            findLegacyAtTimes: (maxTime, limit) => this.findLegacyAtTimes(maxTime, limit),
+            migrateBatch: (times) => this.migrateLegacyAtBatch(times),
+            markCompleted: async () => {
+                await metadata.updateOne(
+                    { _id: legacyAtMetadataName },
+                    { $set: { value: legacyAtMigrationVersion, updatedAt: new Date() } },
+                    { upsert: true },
+                )
+            },
+            reportProgress: (progress) => this.onUpgradeProgress?.(progress),
+        })
     }
 }

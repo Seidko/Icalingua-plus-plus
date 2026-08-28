@@ -67,57 +67,63 @@ test('keeps media items without order metadata unchanged while shifting ordered 
     assert.strictEqual((migrated.files as Array<{ name: string }>)[1], files[1])
 })
 
-test('does not mark migration complete when FTS becomes unavailable', async () => {
+test('migrates in batches and marks complete', async () => {
     let marked = false
+    const batches: number[][] = []
     const progress: boolean[] = []
     await runLegacyAtMigration({
-        searchIndex: {
-            async countTimes() {
-                return 1
-            },
-            async searchTimes() {
-                return null
-            },
-            async syncMessages() {},
-        },
         isClosed: () => false,
         hasCompleted: async () => false,
-        migrateBatch: async () => undefined,
+        countLegacyAt: async () => 1,
+        findLegacyAtTimes: async (maxTime) => (maxTime === undefined ? [100] : []),
+        migrateBatch: async (times) => {
+            batches.push(times)
+        },
         markCompleted: async () => {
             marked = true
         },
         reportProgress: (value) => progress.push(value.active),
     })
-    assert.equal(marked, false)
-    assert.deepEqual(progress, [true, false])
+    assert.deepEqual(batches, [[100]])
+    assert.equal(marked, true)
+    assert.deepEqual(progress, [true, true, false])
 })
 
-test('does not reload FTS when the provider synchronized the migrated batch', async () => {
-    let searchPage = 0
-    let syncCalls = 0
+test('returns early when migration already completed', async () => {
     let marked = false
+    let queries = 0
     await runLegacyAtMigration({
-        searchIndex: {
-            async countTimes() {
-                return 1
-            },
-            async searchTimes() {
-                searchPage++
-                return searchPage === 1 ? [100] : []
-            },
-            async syncMessages() {
-                syncCalls++
-            },
-        },
         isClosed: () => false,
-        hasCompleted: async () => false,
-        migrateBatch: async () => true,
+        hasCompleted: async () => true,
+        findLegacyAtTimes: async () => {
+            queries++
+            return []
+        },
+        migrateBatch: async () => undefined,
         markCompleted: async () => {
             marked = true
         },
         reportProgress: () => undefined,
     })
+    assert.equal(queries, 0)
+    assert.equal(marked, false)
+})
 
-    assert.equal(syncCalls, 0)
-    assert.equal(marked, true)
+test('stops when the provider closes during migration', async () => {
+    let closed = false
+    let marked = false
+    await runLegacyAtMigration({
+        isClosed: () => closed,
+        hasCompleted: async () => false,
+        findLegacyAtTimes: async () => {
+            closed = true
+            return [100]
+        },
+        migrateBatch: async () => undefined,
+        markCompleted: async () => {
+            marked = true
+        },
+        reportProgress: () => undefined,
+    })
+    assert.equal(marked, false)
 })

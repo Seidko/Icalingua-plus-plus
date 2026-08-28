@@ -3,41 +3,11 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import SQLStorageProvider, { MessageSearchIndexFactory } from './SQLStorageProvider'
-import { SQLiteSearchMessage, SQLiteMessageSearchTimesOptions } from './SQLiteMessageSearchIndex'
+import SQLStorageProvider from './SQLStorageProvider'
 
-test('migrates legacy At messages after FTS readiness and records completion', async () => {
+test('migrates legacy At messages and records completion', async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'icalingua-sql-legacy-at-'))
-    let index: {
-        isReady: boolean
-        onReady?: () => void
-    } & Record<string, any>
-    let searchPage = 0
-    const syncedTimes: number[][] = []
     const progresses: Array<{ active: boolean; step: number; total: number; message: string }> = []
-    const factory: MessageSearchIndexFactory = (_filePath, _callbacks, _errorHandle) => {
-        index = {
-            isReady: false,
-            async open() {
-                this.isReady = true
-            },
-            async close() {},
-            async validate() {},
-            async syncMessages(messages: SQLiteSearchMessage[]) {
-                syncedTimes.push(messages.map((message) => Number(message.time)))
-            },
-            async requestRebuild() {},
-            async searchTimes(_keyword: string, _options: SQLiteMessageSearchTimesOptions) {
-                searchPage++
-                return searchPage === 1 ? [100] : []
-            },
-            async countTimes() {
-                return 1
-            },
-        }
-        return index as any
-    }
-
     const provider = new SQLStorageProvider(
         'legacy-at-test',
         'sqlite3',
@@ -45,12 +15,16 @@ test('migrates legacy At messages after FTS readiness and records completion', a
         (error) => {
             throw error
         },
-        factory,
-    )
+        false,
+        true, // isWorkerInstance: run directly instead of delegating to a Worker
+    ) as any
     provider.onUpgradeProgress = (progress) => progresses.push(progress)
 
     try {
+        // 禁止 connect 里的自动调度，改由测试手动触发，保证时序确定
+        provider.legacyAtMigrationStarted = true
         await provider.connect()
+
         const legacyMessages = Array.from({ length: 600 }, (_, index) => ({
             _id: `legacy-at-message-${String(index).padStart(4, '0')}`,
             time: 100,
@@ -68,15 +42,11 @@ test('migrates legacy At messages after FTS readiness and records completion', a
             content: mediaLegacyContent,
             files: JSON.stringify([{ type: 'image/png', order: mediaLegacyContent.indexOf(' tail') }]),
         })
-        index.onReady?.()
 
-        let metadata: any
-        for (let attempt = 0; attempt < 100; attempt++) {
-            metadata = await provider.db('dbMetadata').where('name', 'messageAtMarkupVersion').first()
-            if (metadata) break
-            await new Promise((resolve) => setTimeout(resolve, 10))
-        }
+        provider.legacyAtMigrationStarted = false
+        await provider.migrateLegacyAtMessages()
 
+        const metadata = await provider.db('dbMetadata').where('name', 'messageAtMarkupVersion').first()
         const version = await provider.db('dbVersion').first()
         assert.equal(Number(version?.dbVersion), 25)
         assert.equal(metadata?.value, '1')
@@ -90,7 +60,6 @@ test('migrates legacy At messages after FTS readiness and records completion', a
         assert.deepEqual(JSON.parse(mediaMessage?.files), [
             { type: 'image/png', order: '<IcaAt qq=9001>Alice &amp; Bob</IcaAt> tail'.indexOf(' tail') },
         ])
-        assert.deepEqual(syncedTimes, [[100]])
         assert.equal(
             progresses.some((progress) => progress.active),
             true,

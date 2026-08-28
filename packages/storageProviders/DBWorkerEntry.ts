@@ -66,20 +66,6 @@ const sqlReadMethods = new Set([
     'countUnreadMessagesFrom',
 ])
 
-const searchMethods = new Set([
-    'open',
-    'close',
-    'getState',
-    'setState',
-    'queueMessages',
-    'requestRebuild',
-    'getSyncGeneration',
-    'syncMessages',
-    'searchTimes',
-    'countTimes',
-    'validate',
-])
-
 if (!parentPort) throw new Error('DBWorkerEntry must run in a Worker thread')
 
 const targets = new Map<string, WorkerTarget>()
@@ -92,75 +78,6 @@ const postEvent = (targetId: string, name: string, payload?: unknown): void => {
 const postErrorEvent = (targetId: string, error: unknown): void => {
     postEvent(targetId, 'error', serializeDBWorkerError(error))
 }
-
-const postTargetStatus = (targetId: string, target: WorkerTarget): void => {
-    if (target.kind === 'search') {
-        postEvent(targetId, 'status', {
-            available: target.instance.isAvailable,
-            ready: target.instance.isReady,
-            rebuilding: target.instance.isRebuilding,
-        })
-        return
-    }
-    postEvent(targetId, 'messageSearchStatus', {
-        ready: target.instance.isMessageSearchIndexReady(),
-    })
-}
-
-const callParent = (targetId: string, name: string, args: unknown[]): Promise<unknown> => {
-    const id = nextCallbackId++
-    const message: DBWorkerCallbackRequest = { type: 'callback', id, targetId, name, args }
-    return new Promise((resolve, reject) => {
-        pendingCallbacks.set(id, { resolve, reject })
-        try {
-            parentPort.postMessage(message)
-        } catch (error) {
-            pendingCallbacks.delete(id)
-            reject(error)
-        }
-    })
-}
-
-const createParentMessageSearchSource = (targetId: string, options?: SQLiteMessageSearchSourceCallbackOptions) =>
-    createSQLiteMessageSearchSourceCallbacks(
-        (request) =>
-            callParent(targetId, sqliteMessageSearchSourceMethod, [
-                request,
-            ]) as Promise<SQLiteMessageSearchSourceResult>,
-        options,
-    )
-
-// Keep FTS work off the Worker that serves the primary SQLite database. Large
-// rebuilds and validation scans may take minutes, but room/message operations
-// must remain responsive while they run.
-const createMessageSearchIndex =
-    (targetId: string): MessageSearchIndexFactory =>
-    (filePath, callbacks, errorHandle) =>
-        new SQLiteMessageSearchIndexWorker(
-            filePath,
-            {
-                ...callbacks,
-                ...createParentMessageSearchSource(targetId, {
-                    loadMessageTimeCounts: Boolean(callbacks.loadMessageTimeCounts),
-                    countMessages: Boolean(callbacks.countMessages),
-                }),
-            },
-            errorHandle,
-        )
-
-const createRemoteMessageSearchIndex =
-    (targetId: string): MessageSearchIndexFactory =>
-    () => ({
-        isReady: true,
-        open: async () => undefined,
-        close: async () => undefined,
-        validate: async () => undefined,
-        syncMessages: async () => undefined,
-        requestRebuild: async () => undefined,
-        searchTimes: (keyword, options) =>
-            callParent(targetId, 'searchTimes', [keyword, options]) as Promise<number[] | null>,
-        countTimes: async () => null,
-    })
 
 const createTarget = (targetId: string, kind: DBWorkerTargetKind, args: unknown[]): WorkerTarget => {
     if (targets.has(targetId)) throw new Error(`DB Worker target already exists: ${targetId}`)

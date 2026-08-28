@@ -20,16 +20,13 @@ export interface LegacyAtMessageMigration {
     mediaChanged: boolean
 }
 
-export interface LegacyAtSearchIndex {
-    countTimes(keyword: string): Promise<number | null>
-    searchTimes(keyword: string, options: { maxTime?: number; limit: number }): Promise<number[] | null>
-    syncMessages(messages: Array<{ time: number }>): Promise<void>
-}
-
 export interface LegacyAtMigrationOptions {
-    searchIndex: LegacyAtSearchIndex
     isClosed: () => boolean
     hasCompleted: () => Promise<boolean>
+    /** 查找仍包含旧版 At 标记的、最多 `limit` 个消息时间戳（降序）。 */
+    findLegacyAtTimes: (maxTime: number | undefined, limit: number) => Promise<number[]>
+    /** 可选：旧版 At 消息总数，仅用于进度显示。 */
+    countLegacyAt?: () => Promise<number | null>
     migrateBatch: (times: number[]) => Promise<boolean | void>
     markCompleted: () => Promise<void>
     reportProgress: (progress: DatabaseUpgradeProgress) => void
@@ -148,18 +145,13 @@ export async function runLegacyAtMigration(options: LegacyAtMigrationOptions): P
         })
         progressStarted = true
 
-        const total = await options.searchIndex.countTimes(legacyAtSearchKeyword)
-        if (total === null) return
+        const total = options.countLegacyAt ? await options.countLegacyAt() : null
 
         let step = 0
         let maxTime: number | undefined
         const progressTotal = Math.max(0, Math.trunc(Number(total || 0)))
         while (!options.isClosed()) {
-            const times = await options.searchIndex.searchTimes(legacyAtSearchKeyword, {
-                maxTime,
-                limit: legacyAtMigrationBatchSize,
-            })
-            if (times === null) return
+            const times = await options.findLegacyAtTimes(maxTime, legacyAtMigrationBatchSize)
             if (!times.length) break
 
             const normalizedTimes = Array.from(
@@ -167,12 +159,7 @@ export async function runLegacyAtMigration(options: LegacyAtMigrationOptions): P
             ).sort((left, right) => right - left)
             if (!normalizedTimes.length) break
 
-            const ftsSynchronized = await options.migrateBatch(normalizedTimes)
-            if (ftsSynchronized !== true) {
-                // Rewrite complete timestamp groups so the FTS sidecar is repaired
-                // even if the process stopped after the primary-store write.
-                await options.searchIndex.syncMessages(normalizedTimes.map((time) => ({ time })))
-            }
+            await options.migrateBatch(normalizedTimes)
 
             step += normalizedTimes.length
             options.reportProgress({
