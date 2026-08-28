@@ -26,7 +26,6 @@ let aria2SettingsWindow: BrowserWindow
 let isLocked: boolean = false
 let unlockCallback: Function
 let titleBarUpdatePromise: Promise<void> | null = null
-
 type DatabaseUpgradeProgressSource = 'local' | 'bridge'
 
 const emptyDatabaseUpgradeProgress = (): DatabaseUpgradeProgress => ({
@@ -392,6 +391,10 @@ export const showRequestWindow = () => {
         requestWindow.loadURL(getWinUrl() + '#/friendRequest')
     }
 }
+export const sendToLoginWindow = (channel: string, payload?: any) => {
+    if (loginWindow) loginWindow.webContents.send(channel, payload)
+    else showLoginWindow().then(() => loginWindow.webContents.send(channel, payload))
+}
 export const sendDatabaseUpgradeProgress = (
     progress: DatabaseUpgradeProgress,
     source: DatabaseUpgradeProgressSource = 'local',
@@ -410,10 +413,6 @@ export const sendDatabaseUpgradeProgress = (
         mainWindow.webContents.send('dbUpgradeProgress', databaseUpgradeProgress)
 }
 export const getDatabaseUpgradeProgress = (): DatabaseUpgradeProgress => ({ ...databaseUpgradeProgress })
-export const sendToLoginWindow = (channel: string, payload?: any) => {
-    if (loginWindow) loginWindow.webContents.send(channel, payload)
-    else showLoginWindow().then(() => loginWindow.webContents.send(channel, payload))
-}
 export const sendToMainWindow = (channel: string, payload?: any) => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload)
 }

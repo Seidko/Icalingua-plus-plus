@@ -10,18 +10,12 @@ class FakeDBWorkerClient implements DBWorkerClientLike {
     readonly behaviors = new Map<string, MethodBehavior>()
     isClosed = false
     private kind: DBWorkerTargetKind
-    private callbacks: Record<string, (...args: any[]) => any> = {}
     private readonly blockedRejects = new Set<(error: Error) => void>()
 
     constructor(readonly name: string) {}
 
-    async createTarget(
-        kind: DBWorkerTargetKind,
-        _args: unknown[],
-        callbacks: Record<string, (...args: any[]) => any> = {},
-    ): Promise<string> {
+    async createTarget(kind: DBWorkerTargetKind, _args: unknown[]): Promise<string> {
         this.kind = kind
-        this.callbacks = callbacks
         return `${this.name}-target`
     }
 
@@ -42,12 +36,6 @@ class FakeDBWorkerClient implements DBWorkerClientLike {
 
     block(): Promise<never> {
         return new Promise((_, reject) => this.blockedRejects.add(reject))
-    }
-
-    invokeCallback<T>(name: string, ...args: any[]): Promise<T> {
-        const callback = this.callbacks[name]
-        if (!callback) return Promise.reject(new Error(`Missing callback: ${name}`))
-        return Promise.resolve(callback(...args))
     }
 
     get targetKind(): DBWorkerTargetKind {

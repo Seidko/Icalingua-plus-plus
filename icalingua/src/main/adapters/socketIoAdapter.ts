@@ -181,6 +181,10 @@ const attachSocketEvents = () => {
         ui.setOffline(`与服务器连接断开：${e.message}`)
     })
     socket.on('connect', () => ui.setOnline())
+    socket.on('disconnect', () => {
+        sendDatabaseUpgradeProgress({ active: false, step: 0, total: 0, message: '' }, 'bridge')
+        void updateAppMenu()
+    })
     socket.on('dbUpgradeProgress', (progress: DatabaseUpgradeProgress) => {
         sendDatabaseUpgradeProgress(progress, 'bridge')
         if (!progress.active) void updateAppMenu()

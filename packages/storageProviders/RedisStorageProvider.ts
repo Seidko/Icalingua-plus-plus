@@ -692,14 +692,14 @@ export default class RedisStorageProvider implements StorageProvider {
         await runLegacyAtMigration({
             isClosed: () => this.closed,
             hasCompleted: async () => {
-                const value = await this.redis.hget(`${this.qid}:meta`, legacyAtMetadataName)
+                const value = await this.redis.hget(`${this.qid}:metadata`, legacyAtMetadataName)
                 return String(value || '') === legacyAtMigrationVersion
             },
             countLegacyAt: () => this.countLegacyAtMessages(),
             findLegacyAtTimes: (maxTime, limit) => this.findLegacyAtTimes(maxTime, limit),
             migrateBatch: (times) => this.migrateLegacyAtBatch(times),
             markCompleted: async () => {
-                await this.redis.hset(`${this.qid}:meta`, legacyAtMetadataName, legacyAtMigrationVersion)
+                await this.redis.hset(`${this.qid}:metadata`, legacyAtMetadataName, legacyAtMigrationVersion)
             },
             reportProgress: (progress) => this.onUpgradeProgress?.(progress),
         })

@@ -3,7 +3,6 @@ import path from 'path'
 import { randomUUID } from 'crypto'
 import { Worker } from 'worker_threads'
 import {
-    DBWorkerCallbackResponse,
     DBWorkerIncomingMessage,
     DBWorkerOutgoingMessage,
     DBWorkerRequest,
@@ -12,7 +11,6 @@ import {
     serializeDBWorkerError,
 } from './DBWorkerProtocol'
 
-type DBWorkerCallback = (...args: any[]) => any
 type DBWorkerEventHandler = (name: string, payload: unknown) => void
 
 interface PendingRequest {
@@ -50,7 +48,6 @@ const resolveDBWorker = (): { filename: string; eval?: boolean } => {
 export default class DBWorkerClient {
     private readonly worker: Worker
     private readonly pending = new Map<number, PendingRequest>()
-    private readonly callbacks = new Map<string, Record<string, DBWorkerCallback>>()
     private readonly eventHandlers = new Map<string, DBWorkerEventHandler>()
     private nextRequestId = 1
     private closed = false
@@ -76,17 +73,14 @@ export default class DBWorkerClient {
     async createTarget(
         kind: DBWorkerTargetKind,
         args: unknown[],
-        callbacks: Record<string, DBWorkerCallback> = {},
         eventHandler?: DBWorkerEventHandler,
     ): Promise<string> {
         const targetId = randomUUID()
-        this.callbacks.set(targetId, callbacks)
         if (eventHandler) this.eventHandlers.set(targetId, eventHandler)
         try {
             await this.request({ action: 'create', targetId, kind, args })
             return targetId
         } catch (error) {
-            this.callbacks.delete(targetId)
             this.eventHandlers.delete(targetId)
             throw error
         }
@@ -100,14 +94,12 @@ export default class DBWorkerClient {
         try {
             await this.request({ action: 'dispose', targetId })
         } finally {
-            this.callbacks.delete(targetId)
             this.eventHandlers.delete(targetId)
         }
     }
 
     async terminate(): Promise<void> {
         if (!this.closed) this.fail(new Error('DB Worker terminated'))
-        this.callbacks.clear()
         this.eventHandlers.clear()
         await this.worker.terminate()
     }
@@ -147,23 +139,6 @@ export default class DBWorkerClient {
             }
             return
         }
-        if (message.type === 'callback') void this.handleCallback(message)
-    }
-
-    private async handleCallback(message: Extract<DBWorkerIncomingMessage, { type: 'callback' }>): Promise<void> {
-        const callback = this.callbacks.get(message.targetId)?.[message.name]
-        let response: DBWorkerCallbackResponse
-        try {
-            if (!callback) throw new Error(`Unknown DB Worker callback: ${message.name}`)
-            response = { type: 'callbackResponse', id: message.id, result: await callback(...message.args) }
-        } catch (error) {
-            response = { type: 'callbackResponse', id: message.id, error: serializeDBWorkerError(error) }
-        }
-        try {
-            this.worker.postMessage(response)
-        } catch {
-            // A worker exit is handled by the worker error/exit listeners.
-        }
     }
 
     private fail(error: Error): void {
@@ -171,7 +146,6 @@ export default class DBWorkerClient {
         this.closed = true
         for (const pending of this.pending.values()) pending.reject(error)
         this.pending.clear()
-        this.callbacks.clear()
         this.eventHandlers.clear()
         this.worker.unref()
     }

@@ -18,7 +18,6 @@ export interface DBWorkerClientLike {
     createTarget(
         kind: DBWorkerTargetKind,
         args: unknown[],
-        callbacks?: Record<string, (...args: any[]) => any>,
         eventHandler?: (name: string, payload: unknown) => void,
     ): Promise<string>
     callTarget<T>(targetId: string, method: string, args?: unknown[]): Promise<T>
@@ -78,11 +77,8 @@ export default class SQLStorageProviderWorker implements StorageProvider {
         this.connectOpt = connectOpt
         this.errorHandle = errorHandle
         this.workerFactory = workerFactory
-        this.writer = this.createDedicatedTarget(
-            `icalingua-db-write-${id}`,
-            'sql',
-            {},
-            (name, payload) => this.handleEvent(name, payload),
+        this.writer = this.createDedicatedTarget(`icalingua-db-write-${id}`, 'sql', (name, payload) =>
+            this.handleEvent(name, payload),
         )
         this.readLanes = Array.from({ length: sqliteReadWorkerCount }, (_, index) => this.createReadLane(index))
     }
@@ -233,12 +229,11 @@ export default class SQLStorageProviderWorker implements StorageProvider {
     private createDedicatedTarget(
         name: string,
         kind: DBWorkerTargetKind,
-        callbacks: Record<string, (...args: any[]) => any> = {},
         eventHandler?: (name: string, payload: unknown) => void,
     ): DedicatedWorkerTarget {
         const client = this.workerFactory(name)
         const targetPromise = client
-            .createTarget(kind, [this.id, this.type, this.connectOpt], callbacks, eventHandler)
+            .createTarget(kind, [this.id, this.type, this.connectOpt], eventHandler)
             .then((targetId) => ({ targetId }))
             .catch((error) => ({ error }))
         return { client, targetPromise }
@@ -268,13 +263,11 @@ export default class SQLStorageProviderWorker implements StorageProvider {
     }
 
     private createReadTarget(lane: ReadWorkerLane): Promise<string | null> {
-        return lane.client
-            .createTarget('sqlReader', [this.id, this.type, this.connectOpt])
-            .catch((error) => {
-                lane.healthy = false
-                this.reportBackgroundError(error)
-                return null
-            })
+        return lane.client.createTarget('sqlReader', [this.id, this.type, this.connectOpt]).catch((error) => {
+            lane.healthy = false
+            this.reportBackgroundError(error)
+            return null
+        })
     }
 
     private restartReadLane(lane: ReadWorkerLane): void {
@@ -360,7 +353,6 @@ export default class SQLStorageProviderWorker implements StorageProvider {
         if ('error' in target) throw target.error
         return worker.client.callTarget<T>(target.targetId, method, args)
     }
-
 
     private handleEvent(name: string, payload: unknown): void {
         if (name === 'upgradeProgress') {

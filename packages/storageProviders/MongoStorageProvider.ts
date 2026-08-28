@@ -623,7 +623,7 @@ export default class MongoStorageProvider implements StorageProvider {
 
     private async migrateLegacyAtMessages(): Promise<void> {
         if (this.closed || !this.mdb) return
-        const metadata = this.mdb.collection<any>('meta')
+        const metadata = this.mdb.collection<any>('__icalingua_storage_metadata')
         await runLegacyAtMigration({
             isClosed: () => this.closed,
             hasCompleted: async () => {

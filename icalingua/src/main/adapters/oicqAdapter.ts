@@ -1158,9 +1158,10 @@ const initStorage = async () => {
             default:
                 break
         }
-        if (storage instanceof SQLStorageProvider) {
+        if (storage) {
             storage.onUpgradeProgress = (progress) => {
                 sendDatabaseUpgradeProgress(progress)
+                if (!progress.active) void updateAppMenu()
             }
         }
         await storage.connect()

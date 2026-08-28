@@ -1,4 +1,4 @@
-export type DBWorkerTargetKind = 'sql' | 'sqlReader' | 'search'
+export type DBWorkerTargetKind = 'sql' | 'sqlReader'
 
 export interface SerializedDBWorkerError {
     name: string
@@ -24,21 +24,6 @@ export interface DBWorkerResponse {
     error?: SerializedDBWorkerError
 }
 
-export interface DBWorkerCallbackRequest {
-    type: 'callback'
-    id: number
-    targetId: string
-    name: string
-    args: unknown[]
-}
-
-export interface DBWorkerCallbackResponse {
-    type: 'callbackResponse'
-    id: number
-    result?: unknown
-    error?: SerializedDBWorkerError
-}
-
 export interface DBWorkerEvent {
     type: 'event'
     targetId: string
@@ -46,8 +31,8 @@ export interface DBWorkerEvent {
     payload?: unknown
 }
 
-export type DBWorkerIncomingMessage = DBWorkerResponse | DBWorkerCallbackRequest | DBWorkerEvent
-export type DBWorkerOutgoingMessage = DBWorkerRequest | DBWorkerCallbackResponse
+export type DBWorkerIncomingMessage = DBWorkerResponse | DBWorkerEvent
+export type DBWorkerOutgoingMessage = DBWorkerRequest
 
 export const serializeDBWorkerError = (value: unknown): SerializedDBWorkerError => {
     const error = value instanceof Error ? value : new Error(String(value))
