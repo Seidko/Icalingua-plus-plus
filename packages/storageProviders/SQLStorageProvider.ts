@@ -1113,7 +1113,13 @@ export default class SQLStorageProvider implements StorageProvider {
             let query = this.db<MessageInSQLDB>('messages')
             if (normalized) {
                 const escapedKeyword = escapeSearchLikePattern(normalized)
-                query = query.whereRaw("LOWER(COALESCE(content, '')) LIKE ? ESCAPE '!'", [`%${escapedKeyword}%`])
+                // PostgreSQL: content ILIKE 命中 messages_content_trgm_idx（pg_trgm 原生支持 ILIKE）。
+                // SQLite/MySQL 无 ILIKE 关键字，且两者 LIKE 本身大小写不敏感（SQLite 默认、MySQL 靠 ci 排序规则），保持原样。
+                if (this.type === 'pg') {
+                    query = query.whereRaw("content ILIKE ? ESCAPE '!'", [`%${escapedKeyword}%`])
+                } else {
+                    query = query.whereRaw("LOWER(COALESCE(content, '')) LIKE ? ESCAPE '!'", [`%${escapedKeyword}%`])
+                }
             }
             if (roomId !== 0) query = query.where('roomId', roomId)
             if (senderId !== undefined) query = query.where('senderId', senderId)
