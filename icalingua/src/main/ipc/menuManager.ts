@@ -29,6 +29,7 @@ import {
     getRoomIdByWindow,
     lockMainWindow,
     showAria2SettingsWindow,
+    showScheduledTasksWindow,
     showDeviceManagerWindow,
     showIgnoreManageWindow,
     showRequestWindow,
@@ -77,6 +78,16 @@ import sleep from '../../utils/sleep'
 import { spacingSendMessage } from '../../utils/panguSpacing'
 import { pb } from 'oicq-icalingua-plus-plus'
 import { openGroupAlbum, openGroupAnnouncements, openGroupEssence, openGroupFiles } from '../utils/groupWebApps'
+import { registerGroupAlbumCommentTask } from '../utils/groupAlbumCommentTask'
+import {
+    addScheduledTask,
+    cancelScheduledTask,
+    clearFinishedTasks,
+    fireScheduledTask,
+    listScheduledTasks,
+    removeScheduledTask,
+    rescheduleScheduledTask,
+} from '../utils/scheduledTasks'
 
 const getStickersDir = () => path.join(app.getPath('userData'), 'stickers')
 let cachedStickerSubdirs: string[] | null = null
@@ -1101,6 +1112,10 @@ export const updateAppMenu = async () => {
                 click: () => showDeviceManagerWindow(),
             }),
             new MenuItem({
+                label: '定时任务',
+                click: () => showScheduledTasksWindow(),
+            }),
+            new MenuItem({
                 label: '查看合并转发消息',
                 async click() {
                     const win = newIcalinguaWindow({
@@ -1390,6 +1405,23 @@ ipcMain.on('openGroupAnnouncements', async (_, roomId: number) => openGroupAnnou
 ipcMain.on('openGroupFiles', async (_, roomId: number) => openGroupFiles(await getRoom(roomId)))
 ipcMain.on('openGroupAlbum', async (_, roomId: number) => openGroupAlbum(await getRoom(roomId)))
 ipcMain.on('openGroupEssence', async (_, roomId: number) => openGroupEssence(await getRoom(roomId)))
+
+/**
+ * 通用定时任务
+ * 任务由各功能创建（例如相册窗口的注入脚本），执行在主进程，窗口关掉也会跑；
+ * 列表在「Icalingua++ → 定时任务」里查看、改期、取消。
+ */
+registerGroupAlbumCommentTask()
+ipcMain.handle('addScheduledTask', (_, kind: string, at: number, payload: Record<string, any>) =>
+    addScheduledTask(kind, at, payload),
+)
+ipcMain.handle('listScheduledTasks', () => listScheduledTasks())
+ipcMain.handle('cancelScheduledTask', (_, id: string) => cancelScheduledTask(id))
+ipcMain.handle('removeScheduledTask', (_, id: string) => removeScheduledTask(id))
+ipcMain.handle('fireScheduledTask', (_, id: string) => fireScheduledTask(id))
+ipcMain.handle('rescheduleScheduledTask', (_, id: string, at: number) => rescheduleScheduledTask(id, at))
+ipcMain.handle('clearFinishedScheduledTasks', () => clearFinishedTasks())
+ipcMain.on('openScheduledTasks', () => showScheduledTasksWindow())
 ipcMain.on('popupMessageMenu', async (event, e, room: Room, message: Message, sect?: string, history?: boolean) => {
     const win = getSenderWindow(event)
     const bounds = win.getContentBounds()

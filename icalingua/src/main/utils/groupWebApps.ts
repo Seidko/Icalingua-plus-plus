@@ -48,6 +48,10 @@ export const openGroupAlbum = async (room: Room) => {
         width: 800,
         autoHideMenuBar: true,
         title: '群相册',
+        webPreferences: {
+            preload: path.join(getStaticPath(), 'groupAlbumInj.js'),
+            contextIsolation: false,
+        },
     })
     const cookies = await getCookies('qzone.qq.com')
     for (const i in cookies) {

@@ -4,6 +4,7 @@ import AtCacheItem from '@icalingua/types/AtCacheElem'
 import ChatGroup from '@icalingua/types/ChatGroup'
 import IgnoreChatInfo from '@icalingua/types/IgnoreChatInfo'
 import Message from '@icalingua/types/Message'
+import ScheduledTask from '@icalingua/types/ScheduledTask'
 import MessagePageOptions from '@icalingua/types/MessagePage'
 import RoamingStamp from '@icalingua/types/RoamingStamp'
 import Room from '@icalingua/types/Room'
@@ -212,6 +213,34 @@ const ipc = {
     },
     openGroupEssence(roomId: number) {
         ipcRenderer.send('openGroupEssence', roomId)
+    },
+    /** 定时任务：创建、改期、取消、立即执行，执行都在主进程 */
+    addScheduledTask(kind: string, at: number, payload: Record<string, any>): Promise<ScheduledTask> {
+        return ipcRenderer.invoke('addScheduledTask', kind, at, payload)
+    },
+    listScheduledTasks(): Promise<ScheduledTask[]> {
+        return ipcRenderer.invoke('listScheduledTasks')
+    },
+    cancelScheduledTask(id: string): Promise<ScheduledTask[]> {
+        return ipcRenderer.invoke('cancelScheduledTask', id)
+    },
+    removeScheduledTask(id: string): Promise<ScheduledTask[]> {
+        return ipcRenderer.invoke('removeScheduledTask', id)
+    },
+    fireScheduledTask(id: string): Promise<ScheduledTask[]> {
+        return ipcRenderer.invoke('fireScheduledTask', id)
+    },
+    rescheduleScheduledTask(id: string, at: number): Promise<ScheduledTask[]> {
+        return ipcRenderer.invoke('rescheduleScheduledTask', id, at)
+    },
+    clearFinishedScheduledTasks(): Promise<ScheduledTask[]> {
+        return ipcRenderer.invoke('clearFinishedScheduledTasks')
+    },
+    onScheduledTasksUpdated(cb: (tasks: ScheduledTask[]) => void) {
+        ipcRenderer.on('scheduledTasksUpdated', (_, tasks: ScheduledTask[]) => cb(tasks))
+    },
+    openScheduledTasks() {
+        ipcRenderer.send('openScheduledTasks')
     },
     popupAvatarMenu(message: Message, room: Room, e) {
         ipcRenderer.send('popupAvatarMenu', message, room, { x: e.screenX, y: e.screenY })

@@ -23,6 +23,7 @@ let setLockPasswordWindow: BrowserWindow
 let settingsWindow: BrowserWindow
 let ignoreManageWindow: BrowserWindow
 let aria2SettingsWindow: BrowserWindow
+let scheduledTasksWindow: BrowserWindow
 let isLocked: boolean = false
 let unlockCallback: Function
 let titleBarUpdatePromise: Promise<void> | null = null
@@ -487,6 +488,32 @@ export const showIgnoreManageWindow = () => {
     ignoreManageWindow.loadURL(getWinUrl() + '#/ignoreManage')
     return ignoreManageWindow
 }
+export const showScheduledTasksWindow = () => {
+    if (scheduledTasksWindow && !scheduledTasksWindow.isDestroyed()) {
+        scheduledTasksWindow.show()
+        scheduledTasksWindow.focus()
+        return scheduledTasksWindow
+    }
+
+    const size = screen.getPrimaryDisplay().size
+    scheduledTasksWindow = newIcalinguaWindow(
+        {
+            height: Math.min(600, size.height - 200),
+            width: 520,
+            autoHideMenuBar: true,
+            webPreferences: {
+                nodeIntegration: true,
+                contextIsolation: false,
+            },
+        },
+        { stableTitle: 'Icalingua++ 定时任务' },
+    )
+    scheduledTasksWindow.on('closed', () => {
+        scheduledTasksWindow = null
+    })
+    scheduledTasksWindow.loadURL(getWinUrl() + '#/scheduledTasks')
+    return scheduledTasksWindow
+}
 export const showAria2SettingsWindow = () => {
     if (aria2SettingsWindow && !aria2SettingsWindow.isDestroyed()) {
         aria2SettingsWindow.show()
@@ -630,6 +657,7 @@ export const destroyWindow = () => {
     if (settingsWindow && !settingsWindow.isDestroyed()) settingsWindow.destroy()
     if (ignoreManageWindow && !ignoreManageWindow.isDestroyed()) ignoreManageWindow.destroy()
     if (aria2SettingsWindow && !aria2SettingsWindow.isDestroyed()) aria2SettingsWindow.destroy()
+    if (scheduledTasksWindow && !scheduledTasksWindow.isDestroyed()) scheduledTasksWindow.destroy()
 }
 export const getLoginWindow = () => loginWindow
 export const getMainWindowScreen = () => {

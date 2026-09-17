@@ -1,6 +1,7 @@
 import Vue from 'vue'
 import Router from 'vue-router'
 import ChatView from '../views/ChatView.vue'
+import ScheduledTasksView from '../views/ScheduledTasksView.vue'
 import HistoryView from '../views/HistoryView.vue'
 import LoginView from '../views/LoginView.vue'
 import Aria2Settings from '../views/Aria2Settings.vue'
@@ -50,6 +51,11 @@ export default new Router({
             path: '/muteUser/:gin/:uin/:groupName/:userName/:anonymousflag',
             name: 'mute-user-confirm-page',
             component: MuteUser,
+        },
+        {
+            path: '/scheduledTasks',
+            name: 'scheduled-tasks-page',
+            component: ScheduledTasksView,
         },
         {
             path: '/history',
