@@ -78,6 +78,7 @@ import sleep from '../../utils/sleep'
 import { spacingSendMessage } from '../../utils/panguSpacing'
 import { pb } from 'oicq-icalingua-plus-plus'
 import { openGroupAlbum, openGroupAnnouncements, openGroupEssence, openGroupFiles } from '../utils/groupWebApps'
+import { deleteGroupAlbumComment, listGroupAlbumComments } from '../utils/groupAlbumComment'
 import { registerGroupAlbumCommentTask } from '../utils/groupAlbumCommentTask'
 import {
     addScheduledTask,
@@ -1422,6 +1423,10 @@ ipcMain.handle('fireScheduledTask', (_, id: string) => fireScheduledTask(id))
 ipcMain.handle('rescheduleScheduledTask', (_, id: string, at: number) => rescheduleScheduledTask(id, at))
 ipcMain.handle('clearFinishedScheduledTasks', () => clearFinishedTasks())
 ipcMain.on('openScheduledTasks', () => showScheduledTasksWindow())
+
+// 相册窗口注入脚本用：读评论（选回复目标）、删评论（即时动作，不进队列）
+ipcMain.handle('listAlbumComments', (_, payload: any) => listGroupAlbumComments(payload))
+ipcMain.handle('deleteAlbumComment', (_, payload: any) => deleteGroupAlbumComment(payload))
 ipcMain.on('popupMessageMenu', async (event, e, room: Room, message: Message, sect?: string, history?: boolean) => {
     const win = getSenderWindow(event)
     const bounds = win.getContentBounds()

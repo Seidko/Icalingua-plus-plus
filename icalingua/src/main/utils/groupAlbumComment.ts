@@ -3,17 +3,56 @@ import { getCookies } from '../ipc/botAndStorage'
 /**
  * 群相册照片评论（非公开 cgi，详见 docs/group-album-comment-api.md）
  *
- * 评论接口：POST https://h5.qzone.qq.com/proxy/domain/u.photo.qzone.qq.com/cgi-bin/upp/qun_add_photocmt_v2
+ * 用到三个 cgi（都在 .../cgi-bin/upp/ 下，topicId 都是 <群号>|<albumId>|<照片 lloc>）：
+ *   - qun_list_photocmt_v2  读评论（含回复）
+ *   - qun_add_photocmt_v2   发评论 / 发回复
+ *   - qun_del_photocmt_v2   删评论 / 删回复
+ *
+ * 通用要求：
  *   - 需要 qzone cookie（uin/skey/p_uin/p_skey）
  *   - g_tk = hash33(p_skey)（注意不是 oicq 的 bot.bkn，那个是 hash33(skey)）
  *   - qzonetoken 每次加载页面都会变，需要现抓相册页 HTML
- *   - topicId = <群号>|<albumId>|<照片 lloc>
+ *   - 真回复是 is_reply=1 + commentId=<父评论 id>；页面自己的回复按钮走 TRPC 且已失效
+ *     （4002 / 10075），改走 cgi 这条路是通的
  */
 
 const UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36'
 const INQQ = 'https://h5.qzone.qq.com/groupphoto/inqq'
+const UPP = 'https://h5.qzone.qq.com/proxy/domain/u.photo.qzone.qq.com/cgi-bin/upp'
 
 const albumPageUrl = (groupId: string) => `https://h5.qzone.qq.com/groupphoto/album?inqq=1&groupId=${groupId}`
+
+/** cgi 都吃 form 表单 */
+const formBody = (fields: Record<string, string | number>) =>
+    Object.entries(fields)
+        .map(([key, value]) => `${key}=${encodeURIComponent(String(value))}`)
+        .join('&')
+
+/** cgi 返回的是 jsonp：既有 `frameElement.callback({...});` 也有 `_Callback({...});` */
+const parseJsonp = (text: string) => {
+    const wrapped = text.match(/frameElement\.callback\(\s*([\s\S]*?)\s*\);/)
+    const named = text.match(/^[A-Za-z_$][\w$]*\s*\(\s*([\s\S]*?)\s*\)\s*;?\s*$/)
+    return JSON.parse(wrapped ? wrapped[1] : named ? named[1] : text)
+}
+
+/** 调 upp 下的 cgi，返回 {code,data}；code 非 0 直接抛错（错误信息带上业务名，方便界面直接显示） */
+const callUpp = async (
+    ctx: QzoneCtx,
+    groupId: string,
+    cgi: string,
+    action: string,
+    fields: Record<string, string | number>,
+) => {
+    const res = await fetch(`${UPP}/${cgi}?g_tk=${ctx.g_tk}&qzonetoken=${ctx.qzonetoken}`, {
+        method: 'POST',
+        headers: ajaxHeaders(ctx, groupId),
+        body: formBody(fields),
+    })
+    if (!res.ok) throw new Error(`${action}失败 HTTP ${res.status}`)
+    const json = parseJsonp(await res.text())
+    if (json.code !== 0) throw new Error(`${action}失败 code=${json.code} ${json.message || ''}`)
+    return json as { code: number; message?: string; data?: any }
+}
 
 /** QZone 的 csrf token 算法（初始值 5381） */
 const hash33 = (text: string) => {
@@ -110,44 +149,107 @@ export const getGroupAlbumInfo = async (groupId: string, albumId: string) => {
     }
 }
 
-/** 给某张照片发评论，成功返回评论 id */
+/** 评论列表：顶层评论，每条带自己的回复 */
+export const listGroupAlbumComments = async (options: { groupId: string; albumId: string; picKey: string }) => {
+    const { groupId, albumId, picKey } = options
+    const ctx = await getQzoneCtx(groupId)
+    const query = new URLSearchParams({
+        inCharset: 'utf-8',
+        outCharset: 'utf-8',
+        uin: ctx.uin,
+        hostUin: ctx.uin,
+        ref: 'qunphoto',
+        format: 'jsonp',
+        start: '0',
+        num: '50',
+        topicId: `${groupId}|${albumId}|${picKey}`,
+        g_tk: String(ctx.g_tk),
+        qzonetoken: ctx.qzonetoken,
+        callback: '_Callback',
+    })
+
+    const res = await fetch(`${UPP}/qun_list_photocmt_v2?${query}`, { headers: ajaxHeaders(ctx, groupId) })
+    if (!res.ok) throw new Error(`取评论失败 HTTP ${res.status}`)
+    const json = parseJsonp(await res.text())
+    if (json.code !== 0) throw new Error(`取评论失败 code=${json.code} ${json.message || ''}`)
+
+    // 注意这里是 poster:{ id, name }，不是 { uin, nickname }
+    const poster = (raw: any) => ({ uin: String(raw?.id ?? raw?.uin ?? ''), name: String(raw?.name || '') })
+    const reply = (raw: any) => ({
+        id: String(raw?.id ?? raw?.replyid ?? ''),
+        content: String(raw?.content || ''),
+        postTime: Number(raw?.postTime || 0),
+        poster: poster(raw?.poster),
+    })
+    const comments = (json.data?.comments || []).map((raw: any) => ({
+        id: String(raw?.id ?? raw?.commentid ?? ''),
+        content: String(raw?.content || ''),
+        postTime: Number(raw?.postTime || 0),
+        poster: poster(raw?.poster),
+        replies: (raw?.replies || []).map(reply),
+    }))
+    return { total: Number(json.data?.total || comments.length), comments }
+}
+
+/**
+ * 给某张照片发评论，成功返回评论 id。
+ * 传了 commentId 就是回复那条评论（真回复，而不是往正文里塞「回复 X：」）
+ */
 export const postGroupAlbumPhotoComment = async (options: {
     groupId: string
     albumId: string
     picKey: string
     content: string
     ownerUin: string
+    commentId?: string
 }) => {
-    const { groupId, albumId, picKey, content, ownerUin } = options
+    const { groupId, albumId, picKey, content, ownerUin, commentId } = options
     const ctx = await getQzoneCtx(groupId)
-    const body = [
-        `uin=${ctx.uin}`,
-        `hostUin=${ownerUin}`,
-        `topicId=${encodeURIComponent(`${groupId}|${albumId}|${picKey}`)}`,
-        `commentUin=${ctx.uin}`,
-        `content=${encodeURIComponent(content)}`,
-        'richval=',
-        'richtype=',
-        'inCharset=utf-8',
-        'outCharset=utf-8',
-        'ref=qunphoto',
-        'is_reply=0',
-        `ownerUin=${ownerUin}`,
-        'private=0',
-        'with_fwd=0',
-        'to_tweet=0',
-        `qzreferrer=${encodeURIComponent(albumPageUrl(groupId))}`,
-        `groupId=${groupId}`,
-    ].join('&')
-
-    const res = await fetch(
-        `https://h5.qzone.qq.com/proxy/domain/u.photo.qzone.qq.com/cgi-bin/upp/qun_add_photocmt_v2?g_tk=${ctx.g_tk}&qzonetoken=${ctx.qzonetoken}`,
-        { method: 'POST', headers: ajaxHeaders(ctx, groupId), body },
-    )
-    const text = await res.text()
-    const matched = text.match(/frameElement\.callback\(\s*([\s\S]*?)\s*\);/)
-    if (!matched) throw new Error(`评论接口返回无法解析（HTTP ${res.status}）`)
-    const json = JSON.parse(matched[1])
-    if (json.code !== 0) throw new Error(`评论失败 code=${json.code} ${json.message || ''}`)
+    const json = await callUpp(ctx, groupId, 'qun_add_photocmt_v2', commentId ? '发回复' : '发评论', {
+        uin: ctx.uin,
+        hostUin: ownerUin,
+        topicId: `${groupId}|${albumId}|${picKey}`,
+        commentUin: ctx.uin,
+        content,
+        richval: '',
+        richtype: '',
+        inCharset: 'utf-8',
+        outCharset: 'utf-8',
+        ref: 'qunphoto',
+        is_reply: commentId ? 1 : 0,
+        ...(commentId ? { commentId } : {}),
+        ownerUin,
+        private: 0,
+        with_fwd: 0,
+        to_tweet: 0,
+        qzreferrer: albumPageUrl(groupId),
+        groupId,
+    })
     return String(json.data?.id || '')
+}
+
+/** 删评论 / 删回复：不传 replyId 就是删整条评论（连它下面的回复一起） */
+export const deleteGroupAlbumComment = async (options: {
+    groupId: string
+    albumId: string
+    picKey: string
+    commentId: string
+    replyId?: string
+    ownerUin?: string
+}) => {
+    const { groupId, albumId, picKey, commentId, replyId } = options
+    const ownerUin = options.ownerUin || (await getGroupAlbumInfo(groupId, albumId)).ownerUin
+    const ctx = await getQzoneCtx(groupId)
+    await callUpp(ctx, groupId, 'qun_del_photocmt_v2', '删评论', {
+        uin: ctx.uin,
+        hostUin: ownerUin,
+        topicId: `${groupId}|${albumId}|${picKey}`,
+        commentUin: ctx.uin,
+        is_reply: replyId ? 1 : 0,
+        commentId,
+        ...(replyId ? { replyId } : {}),
+        inCharset: 'utf-8',
+        outCharset: 'utf-8',
+        ref: 'qunphoto',
+    })
 }

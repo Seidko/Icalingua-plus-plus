@@ -55,8 +55,12 @@ export const openGroupAlbum = async (room: Room) => {
     })
     const cookies = await getCookies('qzone.qq.com')
     for (const i in cookies) {
+        // 写 .qzone.qq.com 域而不是只写 h5.qzone.qq.com：
+        // 回复评论是由页面跨域打到 user.qzone.qq.com 的 trpc 接口，
+        // 只写 h5 的话那个域没有登录态，服务端会返回 4002 uin not found（页面照样显示已回复）
         await win.webContents.session.cookies.set({
             url: 'https://h5.qzone.qq.com',
+            domain: '.qzone.qq.com',
             name: i,
             value: cookies[i],
         })

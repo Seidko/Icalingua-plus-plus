@@ -3,15 +3,17 @@
 // 由 icalingua/src/main/utils/groupWebApps.ts 的 openGroupAlbum() 作为 preload 注入
 // （contextIsolation: false），所以可以直接操作 H5 页面的 DOM。
 //
-// 这里只做三件事：取目标照片（albumId + picKey）、取评论内容、取发送时间，
-// 然后交给主进程的定时队列（src/main/utils/groupAlbumScheduler.ts）按点发送。
-// 这样相册窗口关掉也照样发；任务可在「Icalingua++ → 定时任务」里查看和取消。
+// 这里只做两件事：
+//   1. 在评论框旁放定时控件：取目标照片（albumId + picKey）、取评论内容、取发送时间，
+//      交给主进程的定时队列（src/main/utils/scheduledTasks.ts）按点发送，所以相册窗口关掉也照样发；
+//   2. 评论浮层：列出当前照片的评论，可以「定时回复」某条评论（真回复）或「删除」自己的评论 / 回复。
+// 任务在「Icalingua++ → 定时任务」里查看、改期、取消；删除是即时动作，不进队列。
 const { ipcRenderer } = require('electron')
 
 ;(() => {
     const MARK = 'data-icalingua-sched'
     const PREFIX = '[群相册定时]'
-    const state = { taskId: null, at: 0, tick: null }
+    const state = { taskId: null, at: 0, tick: null, photo: null, panel: null }
 
     const log = (...args) => console.log(PREFIX, ...args)
     const pad = (n) => String(n).padStart(2, '0')
@@ -24,7 +26,18 @@ const { ipcRenderer } = require('electron')
     }
 
     const groupId = () => new URLSearchParams(location.search).get('groupId') || ''
-    const shortKey = (key) => (String(key).length > 14 ? `${key.slice(0, 8)}…${key.slice(-4)}` : String(key))
+    const myUin = () => (document.cookie.match(/(?:^|;\s*)uin=o?(\d+)/) || [])[1] || ''
+    const errText = (error) =>
+        String(error?.message || error).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
+
+    const link = (text, onClick, color) => {
+        const a = document.createElement('a')
+        a.href = 'javascript:;'
+        a.textContent = text
+        a.style.cssText = `cursor:pointer;color:${color || '#4a90d9'}`
+        a.addEventListener('click', onClick)
+        return a
+    }
 
     /** 当前照片：从大图 URL 反推 albumId 与 picKey（就是评论 topicId 的第二、三段） */
     function currentPhoto() {
@@ -57,19 +70,24 @@ const { ipcRenderer } = require('electron')
         ui.btn.style.color = ''
     }
 
-    /** 提交定时任务：真正的发送由主进程负责 */
-    async function submit(ui, poster) {
-        const [hh, mm] = ui.time.value.split(':').map(Number)
-        if (!Number.isFinite(hh) || !Number.isFinite(mm)) return setStatus(ui, '先选时间')
-        const content = readContent(poster)
+    /** 时间框里的时间，已过就顺延到明天 */
+    function readAt(ui) {
+        const [hh, mm] = (ui.time.value || '').split(':').map(Number)
+        if (!Number.isFinite(hh) || !Number.isFinite(mm)) return null
+        const at = new Date()
+        at.setHours(hh, mm, 0, 0)
+        if (at.getTime() <= Date.now()) at.setDate(at.getDate() + 1)
+        return at
+    }
+
+    /** 提交定时任务：真正的发送由主进程负责；comment 有值就是回复那条评论 */
+    async function schedule(ui, comment) {
+        const at = readAt(ui)
+        if (!at) return setStatus(ui, '先选时间')
+        const content = readContent(ui.poster || document)
         if (!content) return setStatus(ui, '评论内容为空')
         const photo = currentPhoto()
         if (!photo) return setStatus(ui, '没找到目标照片，请打开照片大图')
-
-        const at = new Date()
-        at.setHours(hh, mm, 0, 0)
-        // 时间已过就顺延到明天
-        if (at.getTime() <= Date.now()) at.setDate(at.getDate() + 1)
 
         ui.btn.textContent = '提交中'
         try {
@@ -78,15 +96,18 @@ const { ipcRenderer } = require('electron')
                 albumId: photo.albumId,
                 picKey: photo.picKey,
                 content,
+                ...(comment ? { commentId: comment.id } : {}),
             })
             state.taskId = task.id
             state.at = task.at
+            const what = comment ? `回复 ${comment.poster.name || comment.poster.uin}` : '评论'
             ui.btn.textContent = '取消'
             ui.btn.style.color = '#ff6b6b'
+            if (state.tick) clearInterval(state.tick)
             const tick = () =>
                 setStatus(
                     ui,
-                    `照片 ${shortKey(photo.picKey)} · ${pad(hh)}:${pad(mm)} 发送 · 剩 ${fmtRemain(task.at - Date.now())}`,
+                    `${what} · ${pad(at.getHours())}:${pad(at.getMinutes())} 发送 · 剩 ${fmtRemain(task.at - Date.now())}`,
                     '#2c7a2c',
                 )
             tick()
@@ -94,11 +115,7 @@ const { ipcRenderer } = require('electron')
             log('已加入定时任务', task.id, new Date(task.at).toLocaleString(), photo.picKey)
         } catch (error) {
             stopTick(ui)
-            setStatus(
-                ui,
-                String(error?.message || error).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''),
-                '#b3402f',
-            )
+            setStatus(ui, errText(error), '#b3402f')
         }
     }
 
@@ -112,28 +129,29 @@ const { ipcRenderer } = require('electron')
             await ipcRenderer.invoke('cancelScheduledTask', id)
             setStatus(ui, '已取消')
         } catch (error) {
-            setStatus(ui, String(error?.message || error), '#b3402f')
+            setStatus(ui, errText(error), '#b3402f')
         }
     }
 
-    function inject(wrapper) {
-        const op = wrapper.querySelector('.qz-poster-ft > .op') || wrapper.querySelector('.op')
-        if (!op || op.hasAttribute(MARK)) return
-        op.setAttribute(MARK, '1')
+    function inject(poster) {
+        // 自己占一行、贴在评论框下面：塞进页面自带的 .op 悬浮工具条（只有 260 宽，还要和表情/图片图标挤一行）会被顶到相片外面
+        if (poster.querySelector(`[${MARK}-box]`)) return
 
-        const box = document.createElement('span')
-        box.setAttribute('data-icalingua-sched-box', '1')
+        const box = document.createElement('div')
+        box.setAttribute(`${MARK}-box`, '1')
         box.style.cssText =
-            'display:inline-flex;align-items:center;gap:4px;margin-left:8px;font-size:12px;vertical-align:middle'
+            'display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;margin-top:4px;font-size:12px;line-height:1.5;max-width:100%;min-width:0'
         box.innerHTML =
-            '<input type="time" data-icalingua-sched-time style="background:transparent;border:1px solid #cfcfcf;border-radius:3px;color:inherit;font-size:12px;padding:1px 2px;width:78px">' +
-            '<a href="javascript:;" data-icalingua-sched-btn style="cursor:pointer;padding:2px 6px;border:1px solid #cfcfcf;border-radius:3px;color:#4a90d9">定时</a>' +
-            '<span data-icalingua-sched-status style="opacity:.75;white-space:nowrap"></span>'
+            '<input type="time" data-icalingua-sched-time style="flex:none;background:transparent;border:1px solid #cfcfcf;border-radius:3px;color:inherit;font-size:12px;padding:1px 2px;width:78px">' +
+            '<a href="javascript:;" data-icalingua-sched-btn style="flex:none;cursor:pointer;padding:2px 6px;border:1px solid #cfcfcf;border-radius:3px;color:#4a90d9">定时</a>' +
+            '<a href="javascript:;" data-icalingua-sched-list style="flex:none;cursor:pointer;padding:2px 6px;border:1px solid #cfcfcf;border-radius:3px;color:#4a90d9">评论</a>' +
+            '<span data-icalingua-sched-status style="flex:1 1 100%;min-width:0;white-space:normal;word-break:break-word;opacity:.75"></span>'
 
         const ui = {
-            root: wrapper,
+            poster,
             time: box.querySelector('[data-icalingua-sched-time]'),
             btn: box.querySelector('[data-icalingua-sched-btn]'),
+            list: box.querySelector('[data-icalingua-sched-list]'),
             status: box.querySelector('[data-icalingua-sched-status]'),
         }
         const next = new Date(Date.now() + 60 * 1000)
@@ -141,24 +159,163 @@ const { ipcRenderer } = require('electron')
 
         ui.btn.addEventListener('click', () => {
             if (state.tick) cancel(ui)
-            else submit(ui, wrapper)
+            else schedule(ui)
         })
+        ui.list.addEventListener('click', () => togglePanel(ui))
 
-        op.appendChild(box)
+        poster.appendChild(box)
         log('已注入定时控件')
     }
 
-    function scan() {
-        for (const wrapper of document.querySelectorAll('#js-cmt-poster-wrapper, .qz-poster')) {
-            inject(wrapper.closest('#js-cmt-poster-wrapper') || wrapper)
+    /** 评论浮层：列出当前照片的评论，可定时回复 / 删除 */
+    function togglePanel(ui) {
+        if (state.panel && state.panel.style.display === 'block') {
+            state.panel.style.display = 'none'
+            return
         }
+        openPanel(ui)
+    }
+
+    async function openPanel(ui) {
+        const photo = currentPhoto()
+        if (!photo) return setStatus(ui, '没找到目标照片，请打开照片大图')
+        state.photo = photo
+
+        let panel = state.panel
+        if (!panel) {
+            panel = document.createElement('div')
+            panel.setAttribute('data-icalingua-cmt-panel', '1')
+            panel.style.cssText =
+                'position:fixed;right:12px;bottom:12px;width:330px;max-height:56vh;overflow:auto;background:#fff;' +
+                'border:1px solid #ddd;border-radius:6px;box-shadow:0 4px 16px rgba(0,0,0,.18);z-index:2147483647;' +
+                'font-size:12px;line-height:1.6;color:#333;text-align:left'
+            document.body.appendChild(panel)
+            state.panel = panel
+        }
+        panel.style.display = 'block'
+        panel.textContent = '载入评论…'
+        try {
+            const { total, comments } = await ipcRenderer.invoke('listAlbumComments', {
+                groupId: groupId(),
+                albumId: photo.albumId,
+                picKey: photo.picKey,
+            })
+            renderPanel(ui, total, comments)
+        } catch (error) {
+            panel.textContent = errText(error)
+        }
+    }
+
+    function renderPanel(ui, total, comments) {
+        const panel = state.panel
+        panel.textContent = ''
+
+        const head = document.createElement('div')
+        head.style.cssText =
+            'position:sticky;top:0;background:#fff;border-bottom:1px solid #eee;padding:6px 8px'
+        const headRow = document.createElement('div')
+        headRow.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px'
+        const title = document.createElement('span')
+        title.textContent = `${total} 条评论`
+        headRow.appendChild(title)
+        const headOps = document.createElement('span')
+        headOps.style.cssText = 'display:flex;gap:8px;flex:none'
+        headOps.appendChild(link('刷新', () => openPanel(ui)))
+        headOps.appendChild(link('关闭', () => (panel.style.display = 'none'), '#888'))
+        headRow.appendChild(headOps)
+        head.appendChild(headRow)
+        const target = document.createElement('div')
+        target.style.cssText = 'margin-top:2px;color:#999;word-break:break-all'
+        target.textContent = `照片 ${state.photo.picKey}`
+        head.appendChild(target)
+        panel.appendChild(head)
+
+        if (!comments.length) {
+            const empty = document.createElement('div')
+            empty.style.cssText = 'padding:10px;color:#999'
+            empty.textContent = '这条照片还没有评论'
+            panel.appendChild(empty)
+            return
+        }
+        for (const comment of comments) {
+            panel.appendChild(commentRow(ui, comment))
+            for (const reply of comment.replies) panel.appendChild(replyRow(ui, comment, reply))
+        }
+    }
+
+    function contentLine(item) {
+        const line = document.createElement('div')
+        const who = document.createElement('b')
+        who.textContent = `${item.poster.name || item.poster.uin}：`
+        line.appendChild(who)
+        line.appendChild(document.createTextNode(item.content))
+        return line
+    }
+
+    /** 顶层评论：可以定时回复它；自己的评论可以删 */
+    function commentRow(ui, comment) {
+        const box = document.createElement('div')
+        box.style.cssText = 'padding:6px 8px;border-bottom:1px solid #f0f0f0'
+        box.appendChild(contentLine(comment))
+
+        const ops = document.createElement('div')
+        ops.style.cssText = 'margin-top:3px;display:flex;gap:10px'
+        ops.appendChild(
+            link('定时回复', async () => {
+                await schedule(ui, comment)
+                if (state.panel) state.panel.style.display = 'none'
+            }),
+        )
+        if (comment.poster.uin && comment.poster.uin === myUin()) {
+            ops.appendChild(link('删除', () => removeComment(ui, comment), '#c0392b'))
+        }
+        box.appendChild(ops)
+        return box
+    }
+
+    /** 回复：QZone 只有两级，所以这里只给「删自己的回复」入口 */
+    function replyRow(ui, comment, reply) {
+        const box = document.createElement('div')
+        box.style.cssText = 'padding:6px 8px 6px 20px;border-bottom:1px solid #f0f0f0;background:#fafafa'
+        box.appendChild(contentLine(reply))
+
+        if (reply.poster.uin && reply.poster.uin === myUin()) {
+            const ops = document.createElement('div')
+            ops.style.cssText = 'margin-top:3px;display:flex;gap:10px'
+            ops.appendChild(link('删除', () => removeComment(ui, comment, reply), '#c0392b'))
+            box.appendChild(ops)
+        }
+        return box
+    }
+
+    /** 删除是即时动作（不进定时队列）：不给 reply 就是删整条评论，连它下面的回复一起删 */
+    async function removeComment(ui, comment, reply) {
+        const what = reply ? '这条回复' : '这条评论（以及它下面的回复）'
+        if (!window.confirm(`确定删除${what}？`)) return
+        try {
+            await ipcRenderer.invoke('deleteAlbumComment', {
+                groupId: groupId(),
+                albumId: state.photo.albumId,
+                picKey: state.photo.picKey,
+                commentId: comment.id,
+                ...(reply ? { replyId: reply.id } : {}),
+            })
+            log('已删除', reply ? reply.id : comment.id)
+            openPanel(ui)
+        } catch (error) {
+            window.alert(errText(error))
+        }
+    }
+
+    function scan() {
+        for (const poster of document.querySelectorAll('.qz-poster')) inject(poster)
     }
 
     function boot() {
         new MutationObserver(scan).observe(document.documentElement, { childList: true, subtree: true })
         scan()
         window.__icalinguaAlbumSched = {
-            version: 2,
+            version: 3,
             scan,
             state,
             // 调试/自检用：在页面控制台里可以直接看会取到什么目标与内容
