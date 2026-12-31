@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import type DatabaseUpgradeProgress from '@icalingua/types/DatabaseUpgradeProgress'
 import Room from '@icalingua/types/Room'
 import Message from '@icalingua/types/Message'
 import { MessagePagination } from '@icalingua/types/MessagePage'
@@ -21,6 +22,68 @@ const createProvider = (id: string, dataPath: string) =>
         false,
         true,
     )
+
+test('SQL upgrades clear the final progress event and stay idle on reconnect', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'icalingua-sql-upgrade-'))
+    const provider = createProvider('upgrade', directory)
+    const events: DatabaseUpgradeProgress[] = []
+    provider.onUpgradeProgress = (progress) => events.push(progress)
+    try {
+        await provider.connect()
+        assert.deepEqual(events, [])
+        await provider.db.schema.alterTable('messages', (table) => table.dropColumn('emoji_reactions'))
+        await provider.db.schema.alterTable('rooms', (table) => table.dropColumn('notifyMode'))
+        await provider.db('dbVersion').update({ dbVersion: 25 })
+
+        await provider.connect()
+        assert.equal((await provider.db('dbVersion').first()).dbVersion, 27)
+        assert.ok(await provider.db.schema.hasColumn('messages', 'emoji_reactions'))
+        assert.ok(await provider.db.schema.hasColumn('rooms', 'notifyMode'))
+        assert.deepEqual(events, [
+            { active: true, step: 0, total: 2, message: '正在升级数据库...' },
+            { active: true, step: 1, total: 2, message: '升级数据库 v25 → v26' },
+            { active: true, step: 2, total: 2, message: '升级数据库 v26 → v27' },
+            { active: false, step: 0, total: 0, message: '' },
+        ])
+
+        events.length = 0
+        await provider.connect()
+        assert.deepEqual(events, [])
+    } finally {
+        await provider.close()
+        fs.rmSync(directory, { recursive: true, force: true })
+    }
+})
+
+test('a failed SQL upgrade clears progress, reports the failure and permits a retry', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'icalingua-sql-upgrade-failure-'))
+    const provider = createProvider('failure', directory)
+    const events: DatabaseUpgradeProgress[] = []
+    const errors: unknown[] = []
+    provider.errorHandle = (error: unknown) => errors.push(error)
+    provider.onUpgradeProgress = (progress) => events.push(progress)
+    try {
+        await provider.connect()
+        await provider.db('dbVersion').update({ dbVersion: 26 })
+        await provider.db.raw(`CREATE TRIGGER failUpgrade BEFORE UPDATE ON dbVersion
+            BEGIN SELECT RAISE(ABORT, 'upgrade interrupted'); END`)
+
+        await assert.rejects(provider.connect(), /upgrade interrupted/)
+        assert.equal(errors.length, 1)
+        assert.equal((await provider.db('dbVersion').first()).dbVersion, 26)
+        assert.equal(events.at(-2)?.active, true)
+        assert.deepEqual(events.at(-1), { active: false, step: 0, total: 0, message: '' })
+
+        await provider.db.raw('DROP TRIGGER failUpgrade')
+        events.length = 0
+        await provider.connect()
+        assert.equal((await provider.db('dbVersion').first()).dbVersion, 27)
+        assert.equal(events.at(-1)?.active, false)
+    } finally {
+        await provider.close()
+        fs.rmSync(directory, { recursive: true, force: true })
+    }
+})
 
 test('SQLite worker searches the primary database across updates, migration batches and deletes', async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'icalingua-sql-search-'))

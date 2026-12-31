@@ -470,8 +470,9 @@ export default class SQLStorageProvider implements StorageProvider {
             step++
             this.reportUpgradeProgress({ active: true, step, total, message: msg })
         }
-        // 这个 switch 居然不用 break，好耶！
         try {
+            this.reportUpgradeProgress({ active: true, step, total, message: '正在升级数据库...' })
+            // 依次执行当前版本之后的所有升级脚本。
             switch (dbVersion) {
                 case 0:
                     report('升级数据库 v0 → v1')
@@ -571,9 +572,9 @@ export default class SQLStorageProvider implements StorageProvider {
                 default:
                     break
             }
-            return true
-        } catch (e) {
-            this.errorHandle(e)
+        } finally {
+            // Bridge 会把最后一次进度重发给新连接，升级结束时必须清除它。
+            this.reportUpgradeProgress({ active: false, step: 0, total: 0, message: '' })
         }
     }
 
@@ -807,12 +808,6 @@ export default class SQLStorageProvider implements StorageProvider {
             const dbVersion = await this.db<DBVersion>(`dbVersion`).select('dbVersion')
             // 若版本低于当前版本则启动升级函数
             if (dbVersion[0].dbVersion < dbVersionLatest) {
-                this.reportUpgradeProgress({
-                    active: true,
-                    step: 0,
-                    total: dbVersionLatest - dbVersion[0].dbVersion,
-                    message: '正在升级数据库...',
-                })
                 await this.updateDB(dbVersion[0].dbVersion)
             }
 
@@ -825,6 +820,7 @@ export default class SQLStorageProvider implements StorageProvider {
             if (this.type === 'pg') await this.ensureTrgmSearchIndex()
         } catch (e) {
             this.errorHandle(e)
+            throw e
         }
     }
 
