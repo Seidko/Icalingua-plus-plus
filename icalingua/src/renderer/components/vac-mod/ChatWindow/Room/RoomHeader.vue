@@ -68,8 +68,8 @@
                             <button
                                 type="button"
                                 class="vac-svg-button vac-room-action"
-                                title="群相册"
-                                aria-label="打开群相册"
+                                title="群动态与相册"
+                                aria-label="打开群动态与相册"
                                 @click="$emit('open-group-album')"
                             >
                                 <svg-icon name="album" />

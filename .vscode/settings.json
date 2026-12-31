@@ -4,5 +4,6 @@
     "i18n-ally.localesPaths": [
         "icalingua-noctalia-plugin/i18n",
         "icalingua/src/renderer/components/vac-mod/locales"
-    ]
+    ],
+    "js/ts.tsdk.path": "node_modules/typescript/lib"
 }

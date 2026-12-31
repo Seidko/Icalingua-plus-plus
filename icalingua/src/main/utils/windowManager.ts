@@ -13,6 +13,7 @@ import crypto from 'crypto'
 import atCache from './atCache'
 import * as themes from './themes'
 import DatabaseUpgradeProgress from '@icalingua/types/DatabaseUpgradeProgress'
+import { initScheduledTasks } from './scheduledTasks'
 
 let loginWindow: BrowserWindow
 let mainWindow: BrowserWindow
@@ -50,19 +51,10 @@ const chatWindows: Map<number, BrowserWindow> = new Map()
 
 const PROTOCOL_UNSUPPORT = '暂不支持此功能'
 
-async function loadDevtools(window: BrowserWindow) {
-    try {
-        // require.resolve 会给出 vue-devtools/lib/index.js 的路径
-        const moduleFile = path.resolve(require.resolve('vue-devtools'))
-        const extensionDir = path.join(path.dirname(path.dirname(moduleFile)), 'vender')
-        await window.webContents.session.loadExtension(extensionDir)
-    } catch (e) {
-        console.error('Failed to load vue-devtools extension.', e)
-    }
-}
-
 export const isAppLocked = () => isLocked
-export const loadMainWindow = (show = process.env.NODE_ENV !== 'development' && !argv.hide) => {
+export const loadMainWindow = (show = !argv.hide) => {
+    // 登录后即恢复计时，不依赖用户打开任务管理器。重建主窗口时调用是幂等的。
+    initScheduledTasks()
     //start main window
     const winSize = getConfig().winSize
     const themeColor = themes.getThemeBackgroundColor()
@@ -95,10 +87,6 @@ export const loadMainWindow = (show = process.env.NODE_ENV !== 'development' && 
             globalShortcut.unregisterAll()
         }
     })
-
-    if (process.env.NODE_ENV === 'development') {
-        loadDevtools(mainWindow)
-    }
 
     setTimeout(
         () =>
@@ -315,7 +303,7 @@ export const setMainWindowTitleBarHidden = (hidden: boolean) => {
     })
 }
 export const showMainWindow = () => {
-    if (mainWindow && process.env.NODE_ENV !== 'development' && !argv.hide) {
+    if (mainWindow && !argv.hide) {
         mainWindow.show()
         mainWindow.focus()
     }
@@ -356,11 +344,6 @@ export const showLoginWindow = (isConfiguringBridge = false, disableIdLogin = fa
             loginWindow = null
         })
 
-        if (process.env.NODE_ENV === 'development') {
-            loadDevtools(loginWindow)
-            loginWindow.minimize()
-        }
-
         return loginWindow.loadURL(
             getWinUrl() + `#/login?bridge=${isConfiguringBridge}&disableIdLogin=${disableIdLogin}`,
         )
@@ -384,10 +367,6 @@ export const showRequestWindow = () => {
             },
             { stableTitle: 'Icalingua++ FriendRequest' },
         )
-
-        if (process.env.NODE_ENV === 'development') {
-            loadDevtools(requestWindow)
-        }
 
         requestWindow.loadURL(getWinUrl() + '#/friendRequest')
     }
@@ -498,8 +477,10 @@ export const showScheduledTasksWindow = () => {
     const size = screen.getPrimaryDisplay().size
     scheduledTasksWindow = newIcalinguaWindow(
         {
-            height: Math.min(600, size.height - 200),
-            width: 520,
+            height: Math.min(680, size.height - 140),
+            width: 580,
+            minWidth: 360,
+            minHeight: 320,
             autoHideMenuBar: true,
             webPreferences: {
                 nodeIntegration: true,
@@ -717,10 +698,6 @@ export const showDeviceManagerWindow = () => {
             { stableTitle: 'Icalingua++ DeviceManager' },
         )
 
-        if (process.env.NODE_ENV === 'development') {
-            loadDevtools(deviceManagerWindow)
-        }
-
         deviceManagerWindow.loadURL(getWinUrl() + '#/deviceManager')
     }
 }
@@ -839,10 +816,6 @@ export const openChatWindow = async (roomId: number, roomName: string, gotoMessa
     win.on('focus', () => {
         win.webContents.send('clearUnread')
     })
-
-    if (process.env.NODE_ENV === 'development') {
-        loadDevtools(win)
-    }
 
     win.webContents.on('did-finish-load', () => {
         win.webContents.setZoomFactor(getConfig().zoomFactor / 100)

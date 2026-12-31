@@ -1,5 +1,5 @@
 import type Room from '@icalingua/types/Room'
-import { screen } from 'electron'
+import { BrowserWindow, screen } from 'electron'
 import fs from 'fs'
 import path from 'path'
 import getStaticPath from '../../utils/getStaticPath'
@@ -39,20 +39,38 @@ export const openGroupEssence = async (room: Room) => {
     await win.loadURL('https://qun.qq.com/essence/index?gc=' + -room.roomId)
 }
 
-export const openGroupAlbum = async (room: Room) => {
-    if (room.roomId >= 0) return
+const groupPhotoWindows = new Map<number, BrowserWindow>()
 
-    const size = screen.getPrimaryDisplay().size
-    const win = newIcalinguaWindow({
-        height: size.height - 200,
-        width: 800,
-        autoHideMenuBar: true,
-        title: '群相册',
-        webPreferences: {
-            preload: path.join(getStaticPath(), 'groupAlbumInj.js'),
-            contextIsolation: false,
+/** 群动态和相册共享一个窗口。移动版动态的群号必须放在路径里，电脑版相册用查询参数。 */
+export const openGroupDynamic = async (room: Room) => {
+    if (room.roomId >= 0) return
+    const existing = groupPhotoWindows.get(room.roomId)
+    if (existing && !existing.isDestroyed()) {
+        existing.show()
+        existing.focus()
+        return
+    }
+
+    const groupId = String(-room.roomId)
+    const size = screen.getPrimaryDisplay().workAreaSize
+    const win = newIcalinguaWindow(
+        {
+            height: Math.min(860, size.height - 64),
+            width: Math.min(920, size.width),
+            minWidth: 480,
+            minHeight: 420,
+            autoHideMenuBar: true,
+            webPreferences: {
+                preload: path.join(__dirname, 'groupPhotoPreload.js'),
+                contextIsolation: true,
+                sandbox: true,
+                additionalArguments: [`--group-photo=${groupId}`],
+            },
         },
-    })
+        { stableTitle: `群动态与相册 · ${room.roomName}` },
+    )
+    groupPhotoWindows.set(room.roomId, win)
+    win.once('closed', () => groupPhotoWindows.delete(room.roomId))
     const cookies = await getCookies('qzone.qq.com')
     for (const i in cookies) {
         // 写 .qzone.qq.com 域而不是只写 h5.qzone.qq.com：
@@ -74,8 +92,11 @@ export const openGroupAlbum = async (room: Room) => {
         }
         return { action: 'deny' }
     })
-    await win.loadURL('https://h5.qzone.qq.com/groupphoto/album?inqq=1&groupId=' + -room.roomId)
+    await win.loadURL(`https://h5.qzone.qq.com/groupphoto/inqq/recent/${groupId}/groupphoto`)
 }
+
+// 兼容既有聊天窗口的 openGroupAlbum IPC。
+export const openGroupAlbum = openGroupDynamic
 
 export const openGroupAnnouncements = async (room: Room) => {
     if (room.roomId >= 0) return

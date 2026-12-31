@@ -436,5 +436,5 @@ export default {
 </style>
 
 <style lang="scss">
-@import '../components/vac-mod/styles/index.scss';
+@use '../components/vac-mod/styles/index.scss';
 </style>

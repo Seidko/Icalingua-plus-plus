@@ -1,38 +1,59 @@
 <template>
     <div class="root">
-        <div class="head">
-            <span>{{ pending.length ? `${pending.length} 条待执行` : '暂无任务' }}</span>
-            <button v-if="finished.length" @click="clearFinished">清除已结束</button>
-        </div>
-        <div v-if="hint" class="hint">{{ hint }}</div>
-        <div v-for="task in ordered" :key="task.id" class="task">
+        <header>
             <div class="row">
-                <b>{{ formatAt(task.at) }}</b>
-                <span class="state" :class="task.state">{{ stateText(task.state) }}</span>
-                <span v-if="task.state === 'pending'" class="dim">剩 {{ remainText(task.at) }}</span>
+                <h2>定时任务</h2>
+                <button v-if="finished.length" class="link" @click="clearFinished">清除已结束</button>
             </div>
-            <div class="title">{{ task.title }}</div>
-            <div v-if="task.detail" class="row dim">{{ task.detail }}</div>
+            <p>到点时请保持客户端运行、账号在线。关闭群动态与相册窗口不影响发送。</p>
+            <nav>
+                <button :aria-pressed="!history" @click="history = false">进行中 {{ pending.length }}</button>
+                <button :aria-pressed="history" @click="history = true">已结束 {{ finished.length }}</button>
+            </nav>
+        </header>
+        <div v-if="hint" role="status" class="hint">{{ hint }}</div>
+        <div v-if="!ordered.length" class="empty">
+            <i class="el-icon-time"></i>
+            <strong>{{ history ? '暂无已结束任务' : '暂无进行中的任务' }}</strong>
+            <p v-if="!history">在群动态或照片评论中勾选「定时发送」即可添加</p>
+        </div>
+        <article v-for="task in ordered" :key="task.id" class="task">
+            <div class="row">
+                <b>{{ task.title }}</b>
+                <span class="state" :class="task.state">{{ stateText(task.state) }}</span>
+            </div>
+            <div v-if="task.detail" class="dim">{{ task.detail }}</div>
             <div v-if="task.preview" class="preview">{{ task.preview }}</div>
-            <div v-if="task.message" class="row dim">{{ task.message }}</div>
+            <div class="row time">
+                <time><i class="el-icon-time"></i> {{ formatAt(task.at) }}</time>
+                <span v-if="task.state === 'pending'">还剩 {{ remainText(task.at) }}</span>
+            </div>
+            <div v-if="task.message" class="dim" :class="task.state">{{ task.message }}</div>
             <div class="ops">
                 <template v-if="task.state === 'pending'">
-                    <input type="time" :value="editTime[task.id]" @input="editTime[task.id] = $event.target.value" />
-                    <button @click="reschedule(task)">改期</button>
-                    <button @click="fire(task)">立即执行</button>
-                    <button @click="cancel(task)">取消</button>
+                    <template v-if="editing === task.id">
+                        <input type="datetime-local" step="1" v-model="editTime" aria-label="新的发送时间" />
+                        <button @click="editing = null">返回</button>
+                        <button class="primary" @click="reschedule(task)">确认改期</button>
+                    </template>
+                    <template v-else>
+                        <button class="link" @click="cancel(task)">取消定时</button>
+                        <button @click="edit(task)">改期</button>
+                        <button class="primary" @click="fire(task)">立即执行</button>
+                    </template>
                 </template>
-                <template v-else>
+                <template v-else-if="task.state !== 'running'">
                     <button v-if="task.state === 'failed'" @click="fire(task)">重试</button>
-                    <button @click="remove(task)">删除</button>
+                    <button @click="remove(task)">删除记录</button>
                 </template>
             </div>
-        </div>
+        </article>
     </div>
 </template>
 
 <script>
 import ipc from '../utils/ipc'
+import { createRendererLifecycleScope } from '../utils/rendererLifecycleScope'
 
 const pad = (n) => String(n).padStart(2, '0')
 
@@ -41,32 +62,32 @@ export default {
     data() {
         return {
             tasks: [],
-            editTime: {},
+            editing: null,
+            editTime: '',
+            history: false,
             now: Date.now(),
             hint: '',
-            tick: null,
             hintTimer: null,
         }
     },
     computed: {
         pending() {
-            return this.tasks.filter((task) => task.state === 'pending')
+            return this.tasks.filter((task) => ['pending', 'running'].includes(task.state))
         },
         finished() {
-            return this.tasks.filter((task) => task.state !== 'pending')
+            return this.tasks.filter((task) => !['pending', 'running'].includes(task.state)).reverse()
         },
         ordered() {
-            return [...this.pending, ...this.finished]
+            return this.history ? this.finished : this.pending
         },
     },
     methods: {
         formatAt(at) {
-            const d = new Date(at)
-            return `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+            return this.timeValue(at).replace('T', ' ')
         },
         timeValue(at) {
             const d = new Date(at)
-            return `${pad(d.getHours())}:${pad(d.getMinutes())}`
+            return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
         },
         remainText(at) {
             const s = Math.max(0, Math.round((at - this.now) / 1000))
@@ -88,30 +109,29 @@ export default {
         },
         setHint(text) {
             this.hint = text
-            clearTimeout(this.hintTimer)
-            this.hintTimer = setTimeout(() => (this.hint = ''), 4000)
+            this.lifecycleScope.cancelTimeout(this.hintTimer)
+            this.hintTimer = this.lifecycleScope.timeout(() => (this.hint = ''), 4000)
         },
         applyTasks(tasks) {
+            const active = this.pending.length
             this.tasks = tasks
-            const next = { ...this.editTime }
-            for (const task of tasks) {
-                if (task.state === 'pending' && !next[task.id]) next[task.id] = this.timeValue(task.at)
-            }
-            this.editTime = next
+            if (active && !this.pending.length) this.history = true
+            if (this.history && !this.finished.length) this.history = false
+            if (!tasks.some((t) => t.id === this.editing && t.state === 'pending')) this.editing = null
         },
         errorText(e) {
             return String((e && e.message) || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
         },
+        edit(task) {
+            this.editing = task.id
+            this.editTime = this.timeValue(task.at)
+        },
         async reschedule(task) {
-            const [hh, mm] = String(this.editTime[task.id] || '')
-                .split(':')
-                .map(Number)
-            if (!Number.isFinite(hh) || !Number.isFinite(mm)) return this.setHint('先选时间')
-            const at = new Date()
-            at.setHours(hh, mm, 0, 0)
-            if (at.getTime() <= Date.now()) at.setDate(at.getDate() + 1)
+            const at = new Date(this.editTime)
+            if (!(at.getTime() > Date.now())) return this.setHint('请选择未来的发送时间')
             try {
                 this.applyTasks(await ipc.rescheduleScheduledTask(task.id, at.getTime()))
+                this.editing = null
                 this.setHint('已改期')
             } catch (e) {
                 this.setHint(this.errorText(e))
@@ -135,86 +155,200 @@ export default {
         },
     },
     async created() {
+        this.lifecycleScope = createRendererLifecycleScope()
         document.title = '定时任务'
-        this.applyTasks(await ipc.listScheduledTasks())
-        ipc.onScheduledTasksUpdated((tasks) => this.applyTasks(tasks))
-        this.tick = setInterval(() => {
+        this.lifecycleScope.onIpc('scheduledTasksUpdated', (_, tasks) => this.applyTasks(tasks))
+        this.lifecycleScope.interval(() => {
             this.now = Date.now()
         }, 1000)
+        this.applyTasks(await ipc.listScheduledTasks())
+        this.history = !this.pending.length && !!this.finished.length
     },
     beforeDestroy() {
-        clearInterval(this.tick)
-        clearTimeout(this.hintTimer)
+        this.lifecycleScope.dispose()
     },
 }
 </script>
 
 <style scoped>
 .root {
-    padding: 10px;
+    --text: #21304b;
+    --muted: #64738c;
+    --line: #e0e6f0;
+    --bg: #f3f6fb;
+    --card: white;
+    --blue: #2859cb;
+    min-height: 100vh;
+    box-sizing: border-box;
+    padding: 0 18px 18px;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 14px;
+    line-height: 1.55;
+    overflow-wrap: anywhere;
 }
-.head {
+header {
+    position: sticky;
+    top: 0;
+    background: var(--bg);
+    padding: 20px 0 14px;
+}
+h2,
+p {
+    margin: 0;
+}
+nav {
+    margin-top: 14px;
+    border-bottom: 1px solid var(--line);
+}
+button,
+input {
+    background: var(--card);
+    color: var(--text);
+    padding: 6px 12px;
+    border-radius: 8px;
+    font-size: 13px;
+    border: 1px solid var(--line);
+}
+button {
+    cursor: pointer;
+}
+button:focus-visible,
+input:focus-visible {
+    outline: 2px solid var(--blue);
+}
+button:hover {
+    border-color: var(--blue);
+    color: var(--blue);
+}
+button.link,
+nav button {
+    background: transparent;
+    color: var(--muted);
+    border-color: transparent;
+}
+nav button {
+    border-radius: 0;
+    padding: 6px 14px 10px;
+}
+nav button[aria-pressed='true'] {
+    color: var(--blue);
+    border-bottom: 2px solid var(--blue);
+    font-weight: bold;
+}
+.link:hover {
+    color: var(--blue);
+}
+.primary {
+    background: #2859cb;
+    color: white;
+    border-color: transparent;
+}
+.primary:hover {
+    background: #1844b4;
+    color: white;
+}
+.empty {
+    padding: 18vh 0;
+    text-align: center;
+}
+.empty i {
+    font-size: 38px;
+    display: block;
+    color: var(--muted);
+    margin-bottom: 12px;
+}
+.row,
+.ops {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
+    gap: 8px;
     justify-content: space-between;
-    margin-bottom: 10px;
 }
 .hint {
-    margin-bottom: 8px;
-    color: #e0803a;
-    font-size: 12px;
+    position: fixed;
+    bottom: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    border-radius: 9px;
+    padding: 8px 14px;
+    background: #20304a;
+    color: white;
 }
 .task {
-    border: 1px solid rgba(128, 128, 128, 0.35);
-    border-radius: 6px;
-    padding: 8px 10px;
-    margin-bottom: 8px;
+    border: 1px solid var(--line);
+    background: var(--card);
+    border-radius: 14px;
+    padding: 15px 18px;
+    margin-bottom: 12px;
 }
-.row {
-    display: flex;
-    gap: 8px;
-    align-items: center;
-    line-height: 1.6;
+.dim,
+p,
+.time {
+    margin-top: 5px;
+    color: var(--muted);
+    font-size: 13px;
 }
-.dim {
-    opacity: 0.7;
-    font-size: 12px;
+.time {
+    font-variant-numeric: tabular-nums;
 }
-.title {
-    font-weight: 600;
-    margin-top: 2px;
+.time span {
+    color: var(--blue);
 }
 .preview {
-    margin: 2px 0;
+    margin: 12px 0;
+    padding: 9px 12px;
+    border-radius: 8px;
+    background: var(--bg);
     white-space: pre-wrap;
-    word-break: break-all;
+    user-select: text;
 }
 .state {
     font-size: 12px;
-    padding: 1px 6px;
-    border-radius: 3px;
-    background: rgba(128, 128, 128, 0.18);
+    padding: 3px 10px;
+    border-radius: 14px;
+    background: color-mix(in srgb, currentColor 10%, transparent);
+    color: var(--muted);
 }
-.state.done {
-    color: #2c7a2c;
+.pending,
+.running {
+    color: var(--blue);
 }
-.state.failed,
-.state.missed {
-    color: #b3402f;
+.done {
+    color: #15805f;
+}
+.failed,
+.missed {
+    color: #c33b44;
 }
 .ops {
-    margin-top: 6px;
-    display: flex;
-    gap: 6px;
-    align-items: center;
+    margin-top: 12px;
+    justify-content: flex-end;
 }
+.ops:empty {
+    display: none;
+}
+.ops .link,
 .ops input {
-    font-size: 12px;
+    margin-right: auto;
 }
-.ops button,
-.head button {
-    font-size: 12px;
-    padding: 2px 10px;
-    cursor: pointer;
+@media (prefers-color-scheme: dark) {
+    .root {
+        color-scheme: dark;
+        --text: #e7eefa;
+        --muted: #acbad2;
+        --line: #364159;
+        --bg: #161d2a;
+        --card: #202a3d;
+        --blue: #95b7ff;
+    }
+    .done {
+        color: #68dec2;
+    }
+    .failed,
+    .missed {
+        color: #ffa6a6;
+    }
 }
 </style>

@@ -111,7 +111,7 @@ export default {
 </style>
 
 <style lang="scss">
-@import '../components/vac-mod/styles/index.scss';
+@use '../components/vac-mod/styles/index.scss';
 
 .vac-card-window {
     min-height: 100vh;

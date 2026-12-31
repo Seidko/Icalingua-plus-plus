@@ -1,4 +1,5 @@
-import { app, Menu, protocol } from 'electron'
+import { app, protocol, session } from 'electron'
+import path from 'path'
 import { destroyWindow, getLoginWindow, showLoginWindow, tryToShowAllWindows } from './utils/windowManager'
 import { createBot, logOut } from './ipc/botAndStorage'
 import { getConfig } from './utils/configManager'
@@ -10,14 +11,22 @@ require('./ipc/system')
 require('./ipc/botAndStorage')
 require('./ipc/openImage')
 app.setAppUserModelId('Icalingua++')
-app.setAsDefaultProtocolClient('icalingua')
 startNoctaliaServer()
 protocol.registerBufferProtocol('jsbridge', () => {})
-if (process.env.NODE_ENV === 'development')
+if (process.env.NODE_ENV === 'development') {
+    // 所有应用窗口共用默认会话，扩展只需在启动时加载一次。
+    const extensionDir = path.resolve(path.dirname(require.resolve('vue-devtools')), '../vender')
+    session.defaultSession.extensions
+        .loadExtension(extensionDir)
+        .catch((error) => console.error('Failed to load vue-devtools extension.', error))
     protocol.registerFileProtocol('file', (request, cb) => {
         const pathname = request.url.replace('file:///', '')
         cb(pathname)
     })
+} else {
+    // 开发实例不覆盖已安装客户端的系统协议关联。
+    app.setAsDefaultProtocolClient('icalingua')
+}
 if (getConfig().account.autologin || getConfig().adapter === 'socketIo') {
     if (getConfig().account.autologin) showLoginWindow() && getLoginWindow().hide()
     createBot(getConfig().account)

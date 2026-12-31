@@ -7,13 +7,20 @@ const isProduction = process.env.NODE_ENV === 'production'
 const mainConfig: Configuration = {
     entry: {
         main: path.join(__dirname, '../src/main/index.ts'),
+        groupPhotoPreload: path.join(__dirname, '../static/groupPhotoPreload.js'),
         dbWorker: path.join(__dirname, '../../packages/storageProviders/DBWorkerEntry.ts')
     },
     externals: [
-        ...Object.keys(dependencies || {})
+        ...Object.keys(dependencies || {}),
+        // ws 和 systeminformation 在运行时按平台探测这些可选原生模块，自带回退逻辑。
+        'bufferutil',
+        'utf-8-validate',
+        'osx-temperature-sensor',
+        'macos-temperature-sensor'
     ],
     module: {
         rules: [
+            { test: /groupPhoto\.css$/, type: 'asset/source' },
             {
                 test: /\.ts$/,
                 exclude: /node_modules/,

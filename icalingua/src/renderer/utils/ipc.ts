@@ -236,9 +236,6 @@ const ipc = {
     clearFinishedScheduledTasks(): Promise<ScheduledTask[]> {
         return ipcRenderer.invoke('clearFinishedScheduledTasks')
     },
-    onScheduledTasksUpdated(cb: (tasks: ScheduledTask[]) => void) {
-        ipcRenderer.on('scheduledTasksUpdated', (_, tasks: ScheduledTask[]) => cb(tasks))
-    },
     openScheduledTasks() {
         ipcRenderer.send('openScheduledTasks')
     },

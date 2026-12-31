@@ -77,9 +77,16 @@ import removeGroupNameEmotes from '../../utils/removeGroupNameEmotes'
 import sleep from '../../utils/sleep'
 import { spacingSendMessage } from '../../utils/panguSpacing'
 import { pb } from 'oicq-icalingua-plus-plus'
-import { openGroupAlbum, openGroupAnnouncements, openGroupEssence, openGroupFiles } from '../utils/groupWebApps'
+import {
+    openGroupAlbum,
+    openGroupAnnouncements,
+    openGroupDynamic,
+    openGroupEssence,
+    openGroupFiles,
+} from '../utils/groupWebApps'
 import { deleteGroupAlbumComment, listGroupAlbumComments } from '../utils/groupAlbumComment'
-import { registerGroupAlbumCommentTask } from '../utils/groupAlbumCommentTask'
+import { registerGroupAlbumCommentTask, sendGroupComment } from '../utils/groupAlbumCommentTask'
+import { deleteGroupDynamicComment, findGroupDynamic, listGroupDynamicComments } from '../utils/groupDynamicComment'
 import {
     addScheduledTask,
     cancelScheduledTask,
@@ -568,8 +575,8 @@ const buildRoomMenu = async (room: Room, parentWindow: BrowserWindow = getMainWi
         )
         webApps.append(
             new MenuItem({
-                label: '群相册',
-                click: () => openGroupAlbum(room),
+                label: '群动态与相册',
+                click: () => openGroupDynamic(room),
             }),
         )
         webApps.append(
@@ -1405,6 +1412,7 @@ ipcMain.on('openGlobalMessageSearch', () => openMessageSearchWindow(0, '全部�
 ipcMain.on('openGroupAnnouncements', async (_, roomId: number) => openGroupAnnouncements(await getRoom(roomId)))
 ipcMain.on('openGroupFiles', async (_, roomId: number) => openGroupFiles(await getRoom(roomId)))
 ipcMain.on('openGroupAlbum', async (_, roomId: number) => openGroupAlbum(await getRoom(roomId)))
+ipcMain.on('openGroupDynamic', async (_, roomId: number) => openGroupDynamic(await getRoom(roomId)))
 ipcMain.on('openGroupEssence', async (_, roomId: number) => openGroupEssence(await getRoom(roomId)))
 
 /**
@@ -1424,7 +1432,11 @@ ipcMain.handle('rescheduleScheduledTask', (_, id: string, at: number) => resched
 ipcMain.handle('clearFinishedScheduledTasks', () => clearFinishedTasks())
 ipcMain.on('openScheduledTasks', () => showScheduledTasksWindow())
 
-// 相册窗口注入脚本用：读评论（选回复目标）、删评论（即时动作，不进队列）
+// 群动态与相册窗口的沙盒 preload，动态与照片使用不同的目标和评论列表。
+ipcMain.handle('findGroupDynamic', (_, target) => findGroupDynamic(target))
+ipcMain.handle('listDynamicComments', (_, target) => listGroupDynamicComments(target))
+ipcMain.handle('deleteDynamicComment', (_, target) => deleteGroupDynamicComment(target))
+ipcMain.handle('sendGroupComment', (_, kind, payload) => sendGroupComment(kind, payload))
 ipcMain.handle('listAlbumComments', (_, payload: any) => listGroupAlbumComments(payload))
 ipcMain.handle('deleteAlbumComment', (_, payload: any) => deleteGroupAlbumComment(payload))
 ipcMain.on('popupMessageMenu', async (event, e, room: Room, message: Message, sect?: string, history?: boolean) => {

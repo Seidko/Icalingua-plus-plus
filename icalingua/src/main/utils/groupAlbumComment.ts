@@ -69,13 +69,13 @@ type QzoneCtx = {
 }
 
 /** 取 cookie，算 g_tk，并现抓 qzonetoken */
-const getQzoneCtx = async (groupId: string): Promise<QzoneCtx> => {
+export const getQzoneCtx = async (groupId: string): Promise<QzoneCtx> => {
+    if (!/^\d+$/.test(groupId)) throw new Error('群号无效')
     const cookies = await getCookies('qzone.qq.com')
     const cookieHeader = Object.entries(cookies)
         .map(([k, v]) => `${k}=${v}`)
         .join('; ')
-    const cookiesMap = cookies as Record<string, string>
-    const skey = cookiesMap.p_skey || cookiesMap.skey
+    const skey = cookies.p_skey || cookies.skey
     if (!skey) throw new Error('缺少 qzone 登录 cookie（p_skey），请确认已登录且能打开群相册')
 
     const html = await fetch(albumPageUrl(groupId), {
@@ -88,7 +88,7 @@ const getQzoneCtx = async (groupId: string): Promise<QzoneCtx> => {
 
     return {
         cookieHeader,
-        uin: String(cookiesMap.uin || '').replace(/^o/, ''),
+        uin: String(cookies.uin || '').replace(/^o/, ''),
         g_tk: hash33(skey),
         qzonetoken: matched[1],
     }
@@ -102,49 +102,71 @@ const ajaxHeaders = (ctx: QzoneCtx, groupId: string) => ({
     'User-Agent': UA,
 })
 
-/** 取相册信息：ownerUin（评论要的 hostUin/ownerUin）与照片列表 */
-export const getGroupAlbumInfo = async (groupId: string, albumId: string) => {
-    const ctx = await getQzoneCtx(groupId)
-    const body = [
-        'cmd=qunGetPhotoList',
-        `qunId=${groupId}`,
-        `albumId=${encodeURIComponent(albumId)}`,
-        `qunid=${groupId}`,
-        `albumid=${encodeURIComponent(albumId)}`,
-        `uin=${ctx.uin}`,
-        `hostUin=${ctx.uin}`,
-        'start=0',
-        'num=100',
-        'getCommentCnt=1',
-        'getMemberRole=1',
-        'getalbum=1',
-        'platform=qzone',
-        'inCharset=utf-8',
-        'outCharset=utf-8',
-        'source=qzone',
-        'attach_info=',
-    ].join('&')
-
+/** 群动态、相册共用的 H5 接口，单个 cmd 的结果直接在 data 下。 */
+export const callGroupPhoto = async (
+    ctx: QzoneCtx,
+    groupId: string,
+    cmd: string,
+    fields: Record<string, string | number>,
+) => {
     const res = await fetch(`${INQQ}?g_tk=${ctx.g_tk}&qzonetoken=${ctx.qzonetoken}`, {
         method: 'POST',
         headers: ajaxHeaders(ctx, groupId),
-        body,
+        body: formBody({
+            ...fields,
+            cmd,
+            qunid: groupId,
+            uin: ctx.uin,
+            format: 'json',
+            inCharset: 'utf-8',
+            outCharset: 'utf-8',
+        }),
     })
-    if (!res.ok) throw new Error(`取相册信息失败 HTTP ${res.status}`)
+    if (!res.ok) throw new Error(`${cmd} 失败 HTTP ${res.status}`)
     const json = await res.json()
-    if (json.ret !== 0) throw new Error(`取相册信息失败 ret=${json.ret} ${json.msg || ''}`)
+    if (json.ret !== 0) throw new Error(`${cmd} 失败 ret=${json.ret} ${json.msg || ''}`)
+    return json.data
+}
 
-    const info = json.data?.albuminfo || {}
-    const photos = (json.data?.photolist || []).map((p: any) => ({
-        lloc: String(p.lloc),
-        uploadTime: Number(p.uUploadTime || 0),
-        isCover: p.isCoverPic === 1 || p.isCoverPic === '1',
-    }))
+/** 需要验证目标时逐页查找，取相册信息（如删除评论）只需第一页。 */
+export const getGroupAlbumInfo = async (groupId: string, albumId: string, picKey?: string) => {
+    const ctx = await getQzoneCtx(groupId)
+    const photos: { lloc: string; uploadTime: number; isCover: boolean }[] = []
+    const seen = new Set<string>()
+    let info
+    do {
+        const data = await callGroupPhoto(ctx, groupId, 'qunGetPhotoList', {
+            qunId: groupId,
+            albumId,
+            albumid: albumId,
+            hostUin: ctx.uin,
+            start: photos.length,
+            num: 100,
+            getCommentCnt: 1,
+            getMemberRole: 1,
+            getalbum: 1,
+            platform: 'qzone',
+            source: 'qzone',
+            attach_info: '',
+        })
+        info ??= data?.albuminfo || {}
+        const page = data?.photolist || []
+        if (!page.length || seen.has(page[0].lloc)) break
+        seen.add(page[0].lloc)
+        for (const p of page)
+            photos.push({
+                lloc: String(p.lloc),
+                uploadTime: Number(p.uUploadTime || 0),
+                isCover: p.isCoverPic === 1 || p.isCoverPic === '1',
+            })
+        if (!picKey || page.some((p) => p.lloc === picKey)) break
+    } while (photos.length < Number(info.total))
     return {
         albumId: String(info.albumid || albumId),
         albumName: String(info.name || ''),
         total: Number(info.total || photos.length),
         ownerUin: String(info.createUin || ''),
+        sender: ctx.uin,
         photos,
     }
 }
@@ -188,7 +210,7 @@ export const listGroupAlbumComments = async (options: { groupId: string; albumId
         poster: poster(raw?.poster),
         replies: (raw?.replies || []).map(reply),
     }))
-    return { total: Number(json.data?.total || comments.length), comments }
+    return { total: Number(json.data?.total || comments.length), comments, sender: ctx.uin }
 }
 
 /**
@@ -201,10 +223,12 @@ export const postGroupAlbumPhotoComment = async (options: {
     picKey: string
     content: string
     ownerUin: string
+    sender?: string
     commentId?: string
 }) => {
     const { groupId, albumId, picKey, content, ownerUin, commentId } = options
     const ctx = await getQzoneCtx(groupId)
+    if (options.sender && options.sender !== ctx.uin) throw new Error('登录账号已切换，已停止发送')
     const json = await callUpp(ctx, groupId, 'qun_add_photocmt_v2', commentId ? '发回复' : '发评论', {
         uin: ctx.uin,
         hostUin: ownerUin,
@@ -225,7 +249,8 @@ export const postGroupAlbumPhotoComment = async (options: {
         qzreferrer: albumPageUrl(groupId),
         groupId,
     })
-    return String(json.data?.id || '')
+    if (!json.data?.id) throw new Error('未返回评论 ID，请刷新确认后再重试')
+    return String(json.data.id)
 }
 
 /** 删评论 / 删回复：不传 replyId 就是删整条评论（连它下面的回复一起） */

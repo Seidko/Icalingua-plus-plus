@@ -84,6 +84,8 @@ async function run(id: string) {
     if (!task || (task.state !== 'pending' && task.state !== 'failed')) return
     clearTimer(id)
     task.state = 'running'
+    task.message = ''
+    persist()
     broadcast()
     try {
         const definition = kinds.get(task.kind)
@@ -109,8 +111,11 @@ const ensureLoaded = () => {
         tasks = []
     }
     for (const task of tasks) {
-        // 上次退出时正在执行的，退回待执行
-        if (task.state === 'running') task.state = 'pending'
+        // 上一次的请求可能已经送达，重启时不能自动发第二次。
+        if (task.state === 'running') {
+            task.state = 'failed'
+            task.message = '执行时应用已退出，请确认发送结果后再重试'
+        }
         // 应用没运行导致错过的只做标记，不补执行
         if (task.state === 'pending' && task.at <= Date.now()) {
             task.state = 'missed'
@@ -138,6 +143,7 @@ export const addScheduledTask = async (
     if (!Number.isFinite(time) || time <= Date.now()) throw new Error('时间无效')
 
     const meta = await definition.validate(payload || {})
+    if (time <= Date.now()) throw new Error('校验时已过发送时间，请重新选择')
     const task: ScheduledTask = {
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         kind,

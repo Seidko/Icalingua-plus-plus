@@ -999,7 +999,7 @@ export default {
 </style>
 
 <style lang="scss">
-@import '../components/vac-mod/styles/index.scss';
+@use '../components/vac-mod/styles/index.scss';
 
 .chat-window-root {
     min-height: 100vh;
