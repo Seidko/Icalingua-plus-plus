@@ -1,4 +1,5 @@
 import Message from '@icalingua/types/Message'
+import { decodeMessageId } from '@icalingua/storage-providers/MessageId'
 import OnlineStatusType from '@icalingua/types/OnlineStatusType'
 import Room from '@icalingua/types/Room'
 import GroupMenuContext from '@icalingua/types/GroupMenuContext'
@@ -14,6 +15,7 @@ import getWinUrl from '../../utils/getWinUrl'
 import createPlusOneMessage from '../../utils/createPlusOneMessage'
 import { newIcalinguaWindow } from '../../utils/IcalinguaWindow'
 import atCache from '../utils/atCache'
+import { roomMenuLabel } from '../utils/roomMenuLabel'
 import { getConfig, saveConfigFile } from '../utils/configManager'
 import exit from '../utils/exit'
 import exportContacts from '../utils/exportContacts'
@@ -31,13 +33,19 @@ import {
     showAria2SettingsWindow,
     showScheduledTasksWindow,
     showDeviceManagerWindow,
+    showFlashTransferWindow,
+    showFavoritesWindow,
     showIgnoreManageWindow,
     showRequestWindow,
     showSetLockPasswordWindow,
     showSettingsWindow,
+    sendToWindow,
     tryToShowMainWindow,
 } from '../utils/windowManager'
 import {
+    canSearchEmoticons,
+    canSetMessageReaction,
+    canUseFlashTransfer,
     deleteMessage,
     fetchHistory,
     fetchLatestHistory,
@@ -64,12 +72,24 @@ import {
     setOnlineStatus as setStatus,
     setRoomAutoDownload,
     setRoomAutoDownloadPath,
+    setRoomNotifyMode,
     setRoomPriority,
     sendPacket,
     sendGroupSign,
     getDisabledFeatures,
+    canUseNotifyMode,
+    canSyncNotificationSettings,
+    triggerSyncNotificationSettings,
     sendGroupPoke,
 } from './botAndStorage'
+import {
+    getEffectiveNotificationMode,
+    inferRoomNotifyMode,
+    NOTIFY_MODE_BLOCK,
+    NOTIFY_MODE_GROUP_ASSISTANT,
+    NOTIFY_MODE_NOTIFY,
+    NOTIFY_MODE_RECEIVE_NO_NOTIFY,
+} from '../../utils/notificationMode'
 import { download, downloadFileByMessageData, downloadImage, getImageExt } from './downloadManager'
 import openImage from './openImage'
 import { updateTrayIcon, updateTrayMenu } from '../utils/trayManager'
@@ -284,6 +304,20 @@ const createSenderMessageSearchMenu = (senderId: number, senderName: string, roo
 const buildRoomMenu = async (room: Room, parentWindow: BrowserWindow = getMainWindow()): Promise<Menu> => {
     const pinTitle = room.index ? '解除置顶' : '置顶'
     const updateRoomPriority = (lev: 1 | 2 | 3 | 4 | 5) => setRoomPriority(room.roomId, lev)
+    const notificationMode = getEffectiveNotificationMode(getConfig().notificationMode, canUseNotifyMode())
+    const currentNotifyMode = inferRoomNotifyMode(room)
+    const notifyModeOptions =
+        room.roomId < 0
+            ? [
+                  { label: '允许消息提醒', mode: NOTIFY_MODE_NOTIFY },
+                  { label: '接收消息但不提醒', mode: NOTIFY_MODE_RECEIVE_NO_NOTIFY },
+                  { label: '收进群助手且不提醒', mode: NOTIFY_MODE_GROUP_ASSISTANT },
+                  { label: '屏蔽群消息', mode: NOTIFY_MODE_BLOCK },
+              ]
+            : [
+                  { label: '允许消息提醒', mode: NOTIFY_MODE_NOTIFY },
+                  { label: '接收消息但不提醒', mode: NOTIFY_MODE_RECEIVE_NO_NOTIFY },
+              ]
     const avatarType = room.roomId < 0 ? '群头像' : '头像'
     const menu = Menu.buildFromTemplate([
         {
@@ -307,41 +341,55 @@ const buildRoomMenu = async (room: Room, parentWindow: BrowserWindow = getMainWi
             },
         },
         { type: 'separator' },
-        {
-            label: '优先级',
-            submenu: [
-                {
-                    type: 'radio',
-                    label: '1',
-                    checked: room.priority === 1,
-                    click: () => updateRoomPriority(1),
-                },
-                {
-                    type: 'radio',
-                    label: '2',
-                    checked: room.priority === 2,
-                    click: () => updateRoomPriority(2),
-                },
-                {
-                    type: 'radio',
-                    label: '3',
-                    checked: room.priority === 3,
-                    click: () => updateRoomPriority(3),
-                },
-                {
-                    type: 'radio',
-                    label: '4',
-                    checked: room.priority === 4,
-                    click: () => updateRoomPriority(4),
-                },
-                {
-                    type: 'radio',
-                    label: '5',
-                    checked: room.priority === 5,
-                    click: () => updateRoomPriority(5),
-                },
-            ],
-        },
+        ...(notificationMode === 'qq'
+            ? [
+                  {
+                      label: '消息通知',
+                      submenu: notifyModeOptions.map((option) => ({
+                          type: 'radio' as const,
+                          label: option.label,
+                          checked: currentNotifyMode === option.mode,
+                          click: () => setRoomNotifyMode(room.roomId, option.mode),
+                      })),
+                  },
+              ]
+            : [
+                  {
+                      label: '优先级',
+                      submenu: [
+                          {
+                              type: 'radio' as const,
+                              label: '1',
+                              checked: room.priority === 1,
+                              click: () => updateRoomPriority(1),
+                          },
+                          {
+                              type: 'radio' as const,
+                              label: '2',
+                              checked: room.priority === 2,
+                              click: () => updateRoomPriority(2),
+                          },
+                          {
+                              type: 'radio' as const,
+                              label: '3',
+                              checked: room.priority === 3,
+                              click: () => updateRoomPriority(3),
+                          },
+                          {
+                              type: 'radio' as const,
+                              label: '4',
+                              checked: room.priority === 4,
+                              click: () => updateRoomPriority(4),
+                          },
+                          {
+                              type: 'radio' as const,
+                              label: '5',
+                              checked: room.priority === 5,
+                              click: () => updateRoomPriority(5),
+                          },
+                      ],
+                  },
+              ]),
         {
             label: pinTitle,
             click: () => pinRoom(room.roomId, !room.index),
@@ -357,7 +405,7 @@ const buildRoomMenu = async (room: Room, parentWindow: BrowserWindow = getMainWi
         {
             label: '屏蔽消息',
             click: () =>
-                ui.confirmIgnoreChat({
+                sendToWindow(parentWindow, 'confirmIgnoreChat', {
                     id: room.roomId,
                     name:
                         room.roomId < 0 && getConfig().removeGroupNameEmotes
@@ -484,7 +532,7 @@ const buildRoomMenu = async (room: Room, parentWindow: BrowserWindow = getMainWi
                 if (room.roomId < 0) {
                     const groupInfo = await getGroup(-room.roomId)
                     if (!groupInfo) {
-                        ui.messageError('您不是本群成员，无法为本群添加备注')
+                        sendToWindow(parentWindow, 'messageError', '您不是本群成员，无法为本群添加备注')
                         return
                     }
                     const groupName = getConfig().removeGroupNameEmotes
@@ -508,7 +556,7 @@ const buildRoomMenu = async (room: Room, parentWindow: BrowserWindow = getMainWi
                 } else {
                     const friendInfo = await getFriend(room.roomId)
                     if (!friendInfo) {
-                        ui.messageError('该联系人还不是您的好友，无法为该联系人添加备注')
+                        sendToWindow(parentWindow, 'messageError', '该联系人还不是您的好友，无法为该联系人添加备注')
                         return
                     }
                     await newIcalinguaWindow({
@@ -700,7 +748,7 @@ const buildRoomMenu = async (room: Room, parentWindow: BrowserWindow = getMainWi
             new MenuItem({
                 label: '群成员',
                 async click() {
-                    ui.openGroupMemberPanel(true, -room.roomId)
+                    sendToWindow(parentWindow, 'openGroupMemberPanel', { shown: true, gin: -room.roomId })
                 },
             }),
         )
@@ -709,7 +757,7 @@ const buildRoomMenu = async (room: Room, parentWindow: BrowserWindow = getMainWi
                 label: '全员禁言',
                 async click() {
                     if ((await isAdmin(room.roomId)) === false) {
-                        ui.messageError('您不是本群管理员，无法操作')
+                        sendToWindow(parentWindow, 'messageError', '您不是本群管理员，无法操作')
                         return
                     }
                     const win = newIcalinguaWindow({
@@ -840,7 +888,7 @@ const buildRoomMenu = async (room: Room, parentWindow: BrowserWindow = getMainWi
             new MenuItem({
                 label: '查看共同群聊',
                 click: () => {
-                    getMainWindow().webContents.send('showCommonGroups', room.roomId, room.roomName)
+                    showCommonGroupsInMainWindow(room.roomId, room.roomName)
                 },
             }),
         )
@@ -1035,58 +1083,63 @@ const buildRoomMenu = async (room: Room, parentWindow: BrowserWindow = getMainWi
     return menu
 }
 
-const buildSettingsMenu = async () => [
-    new MenuItem({
-        label: '在线状态',
-        visible: !(await getDisabledFeatures()).includes('OnlineStatus'),
-        submenu: [
-            {
-                type: 'radio' as const,
-                label: '在线',
-                checked: getConfig().account.onlineStatus === OnlineStatusType.Online,
-                click: () => setOnlineStatus(OnlineStatusType.Online),
-            },
-            {
-                type: 'radio' as const,
-                label: '离开',
-                checked: getConfig().account.onlineStatus === OnlineStatusType.Afk,
-                click: () => setOnlineStatus(OnlineStatusType.Afk),
-            },
-            {
-                type: 'radio' as const,
-                label: '隐身',
-                checked: getConfig().account.onlineStatus === OnlineStatusType.Hide,
-                click: () => setOnlineStatus(OnlineStatusType.Hide),
-            },
-            {
-                type: 'radio' as const,
-                label: '忙碌',
-                checked: getConfig().account.onlineStatus === OnlineStatusType.Busy,
-                click: () => setOnlineStatus(OnlineStatusType.Busy),
-            },
-            {
-                type: 'radio' as const,
-                label: 'Q我吧',
-                checked: getConfig().account.onlineStatus === OnlineStatusType.Qme,
-                click: () => setOnlineStatus(OnlineStatusType.Qme),
-            },
-            {
-                type: 'radio' as const,
-                label: '请勿打扰',
-                checked: getConfig().account.onlineStatus === OnlineStatusType.DontDisturb,
-                click: () => setOnlineStatus(OnlineStatusType.DontDisturb),
-            },
-        ],
-    }),
-    new MenuItem({ type: 'separator' }),
-    new MenuItem({
-        label: '设置中心',
-        accelerator: 'CommandOrControl+,',
-        click: showSettingsWindow,
-    }),
-]
+const buildSettingsMenu = async () => {
+    const showOnlineStatus = !(await getDisabledFeatures()).includes('OnlineStatus')
+    return [
+        new MenuItem({
+            label: '在线状态',
+            visible: showOnlineStatus,
+            submenu: [
+                {
+                    type: 'radio' as const,
+                    label: '在线',
+                    checked: getConfig().account.onlineStatus === OnlineStatusType.Online,
+                    click: () => setOnlineStatus(OnlineStatusType.Online),
+                },
+                {
+                    type: 'radio' as const,
+                    label: '离开',
+                    checked: getConfig().account.onlineStatus === OnlineStatusType.Afk,
+                    click: () => setOnlineStatus(OnlineStatusType.Afk),
+                },
+                {
+                    type: 'radio' as const,
+                    label: '隐身',
+                    checked: getConfig().account.onlineStatus === OnlineStatusType.Hide,
+                    click: () => setOnlineStatus(OnlineStatusType.Hide),
+                },
+                {
+                    type: 'radio' as const,
+                    label: '忙碌',
+                    checked: getConfig().account.onlineStatus === OnlineStatusType.Busy,
+                    click: () => setOnlineStatus(OnlineStatusType.Busy),
+                },
+                {
+                    type: 'radio' as const,
+                    label: 'Q我吧',
+                    checked: getConfig().account.onlineStatus === OnlineStatusType.Qme,
+                    click: () => setOnlineStatus(OnlineStatusType.Qme),
+                },
+                {
+                    type: 'radio' as const,
+                    label: '请勿打扰',
+                    checked: getConfig().account.onlineStatus === OnlineStatusType.DontDisturb,
+                    click: () => setOnlineStatus(OnlineStatusType.DontDisturb),
+                },
+            ],
+        }),
+        ...(showOnlineStatus ? [new MenuItem({ type: 'separator' })] : []),
+        new MenuItem({
+            label: '设置中心',
+            accelerator: 'CommandOrControl+,',
+            click: showSettingsWindow,
+        }),
+    ]
+}
 
 export const updateAppMenu = async () => {
+    const notificationMode = getEffectiveNotificationMode(getConfig().notificationMode, canUseNotifyMode())
+    const showSyncNotification = notificationMode === 'qq' && canSyncNotificationSettings()
     let globalMenu = {
         // 应用菜单
         app: [
@@ -1114,6 +1167,15 @@ export const updateAppMenu = async () => {
                         click: () => exportContacts('group'),
                     },
                 ],
+            }),
+            new MenuItem({
+                label: '收藏管理',
+                click: () => showFavoritesWindow(),
+            }),
+            new MenuItem({
+                label: 'QQ 闪传',
+                visible: canUseFlashTransfer(),
+                click: () => showFlashTransferWindow(),
             }),
             new MenuItem({
                 label: '登录设备管理',
@@ -1296,6 +1358,7 @@ export const updateAppMenu = async () => {
             submenu: [
                 {
                     label: '通知优先级',
+                    visible: notificationMode === 'priority',
                     submenu: [
                         ...([1, 2, 3, 4, 5] as const).map((e) => ({
                             type: 'radio' as const,
@@ -1311,6 +1374,13 @@ export const updateAppMenu = async () => {
                             click: () => openImage(path.join(getStaticPath(), 'notification.webp')),
                         },
                     ],
+                },
+                {
+                    label: '同步 QQ 通知设置',
+                    visible: showSyncNotification,
+                    click: () => {
+                        void triggerSyncNotificationSettings()
+                    },
                 },
                 {
                     type: 'checkbox',
@@ -1382,7 +1452,7 @@ export const updateAppMenu = async () => {
                 : selectedRoom.roomName
         menu.append(
             new MenuItem({
-                label: `${roomName}(${Math.abs(selectedRoom.roomId)})`,
+                label: roomMenuLabel(roomName, selectedRoom.roomId),
                 submenu: await buildRoomMenu(selectedRoom),
             }),
         )
@@ -1395,6 +1465,12 @@ const getSenderWindow = (event: Electron.IpcMainEvent): BrowserWindow => {
     const senderWindow = BrowserWindow.fromWebContents(event.sender)
     if (senderWindow && !senderWindow.isDestroyed()) return senderWindow
     return getMainWindow()
+}
+
+const showCommonGroupsInMainWindow = (userId?: number, userName?: string) => {
+    tryToShowMainWindow(() => {
+        sendToWindow(getMainWindow(), 'showCommonGroups', userId, userName)
+    })
 }
 
 ipcMain.on('popupRoomMenu', async (event, roomId: number, e) => {
@@ -1444,7 +1520,47 @@ ipcMain.on('popupMessageMenu', async (event, e, room: Room, message: Message, se
     const bounds = win.getContentBounds()
     const pos = { x: e.x - bounds.x, y: e.y - bounds.y }
     const menu = new Menu()
-    if ((message.deleted || message.hide) && !message.reveal)
+    if (message.system) {
+        if (!history) {
+            if (message.content) {
+                menu.append(
+                    new MenuItem({
+                        label: '复制',
+                        type: 'normal',
+                        click: () => {
+                            clipboard.writeText(String(message.content))
+                        },
+                    }),
+                )
+            }
+            menu.append(
+                new MenuItem({
+                    label: '多选',
+                    type: 'normal',
+                    click: () => {
+                        if (win !== getMainWindow()) {
+                            win.webContents.send('startForward', message._id as string)
+                        } else {
+                            ui.startForward(message._id as string)
+                        }
+                    },
+                }),
+            )
+            menu.append(new MenuItem({ type: 'separator' }))
+            menu.append(
+                new MenuItem({
+                    label: '删除消息',
+                    type: 'normal',
+                    click: () => {
+                        sendToWindow(win, 'confirmRemoveMessages', {
+                            roomId: room.roomId,
+                            messageIds: [message._id as string],
+                        })
+                    },
+                }),
+            )
+        }
+    } else if ((message.deleted || message.hide) && !message.reveal) {
         menu.append(
             new MenuItem({
                 label: '显示',
@@ -1454,7 +1570,35 @@ ipcMain.on('popupMessageMenu', async (event, e, room: Room, message: Message, se
                 },
             }),
         )
-    else {
+        if (!history) {
+            menu.append(new MenuItem({ type: 'separator' }))
+            menu.append(
+                new MenuItem({
+                    label: '多选',
+                    type: 'normal',
+                    click: () => {
+                        if (win !== getMainWindow()) {
+                            win.webContents.send('startForward', message._id as string)
+                        } else {
+                            ui.startForward(message._id as string)
+                        }
+                    },
+                }),
+            )
+            menu.append(
+                new MenuItem({
+                    label: '删除消息',
+                    type: 'normal',
+                    click: () => {
+                        sendToWindow(win, 'confirmRemoveMessages', {
+                            roomId: room.roomId,
+                            messageIds: [message._id as string],
+                        })
+                    },
+                }),
+            )
+        }
+    } else {
         if (getConfig().debugmode) {
             menu.append(
                 new MenuItem({
@@ -1733,7 +1877,7 @@ ipcMain.on('popupMessageMenu', async (event, e, room: Room, message: Message, se
                             label: '刷新视频地址',
                             visible: !history,
                             click: async () => {
-                                const newUrl = await getMsgNewURL(String(message._id))
+                                const newUrl = await getMsgNewURL(String(message._id)).catch(() => 'error')
                                 if (newUrl !== 'error') {
                                     renewMessageURL(room.roomId, message._id, newUrl)
                                 } else {
@@ -1858,7 +2002,10 @@ ipcMain.on('popupMessageMenu', async (event, e, room: Room, message: Message, se
                         if (message.senderId === getUin()) {
                             deleteMessage(room.roomId, message._id as string)
                         } else {
-                            ui.confirmDeleteMessage(room.roomId, message._id as string)
+                            sendToWindow(win, 'confirmDeleteMessage', {
+                                roomId: room.roomId,
+                                messageId: message._id as string,
+                            })
                         }
                     },
                 }),
@@ -1891,9 +2038,9 @@ ipcMain.on('popupMessageMenu', async (event, e, room: Room, message: Message, se
                             }).then((retPacket) => {
                                 const ret = pb.decode(retPacket)[4]
                                 if (ret[1]) {
-                                    ui.messageError(ret[1].toString())
+                                    sendToWindow(win, 'messageError', ret[1].toString())
                                 } else {
-                                    ui.messageSuccess('设置精华成功')
+                                    sendToWindow(win, 'messageSuccess', '设置精华成功')
                                 }
                             })
                         },
@@ -1913,9 +2060,9 @@ ipcMain.on('popupMessageMenu', async (event, e, room: Room, message: Message, se
                             }).then((retPacket) => {
                                 const ret = pb.decode(retPacket)[4]
                                 if (ret[1]) {
-                                    ui.messageError(ret[1].toString())
+                                    sendToWindow(win, 'messageError', ret[1].toString())
                                 } else {
-                                    ui.messageSuccess('移出精华成功')
+                                    sendToWindow(win, 'messageSuccess', '移出精华成功')
                                 }
                             })
                         },
@@ -1947,6 +2094,23 @@ ipcMain.on('popupMessageMenu', async (event, e, room: Room, message: Message, se
                     },
                 }),
             )
+        }
+        if (e.canReact && !history && canSetMessageReaction()) {
+            const target = decodeMessageId(message._id)
+            if (target?.type === 'group' && target.groupId === -room.roomId && target.messageSeq) {
+                menu.append(
+                    new MenuItem({
+                        label: '表情回应',
+                        click: () =>
+                            sendToWindow(win, 'openMessageReactionPicker', {
+                                roomId: room.roomId,
+                                messageId: message._id,
+                                x: e.clientX,
+                                y: e.clientY,
+                            }),
+                    }),
+                )
+            }
         }
         if (!history && !message.flash) {
             menu.append(
@@ -2047,6 +2211,20 @@ ipcMain.on('popupMessageMenu', async (event, e, room: Room, message: Message, se
                     click: () => renewMessage(room.roomId, message._id as string, message),
                 }),
             )
+            if (!history) {
+                menu.append(new MenuItem({ type: 'separator' }))
+                menu.append(
+                    new MenuItem({
+                        label: '删除消息',
+                        click: () => {
+                            sendToWindow(win, 'confirmRemoveMessages', {
+                                roomId: room.roomId,
+                                messageIds: [message._id as string],
+                            })
+                        },
+                    }),
+                )
+            }
         }
     }
     menu.popup({ window: win, ...pos })
@@ -2085,6 +2263,21 @@ ipcMain.on('popupStickerMenu', (event, closePanel, e) => {
     const bounds = win.getContentBounds()
     const pos = { x: e.x - bounds.x, y: e.y - bounds.y }
     const menu: Electron.MenuItemConstructorOptions[] = [
+        {
+            label: 'QQ 商城表情包',
+            type: 'normal',
+            click() {
+                sendToWindow(win, 'openMarketEmoticons')
+            },
+        },
+        {
+            label: '搜索 QQ 在线表情',
+            type: 'normal',
+            visible: canSearchEmoticons(),
+            click() {
+                sendToWindow(win, 'openStickerSearch')
+            },
+        },
         {
             label: '打开 Stickers 目录',
             type: 'normal',
@@ -2202,14 +2395,14 @@ ipcMain.on('popupStickerItemMenu', (event, itemName: string, itemList: Array<str
             label: '移动到分类',
             type: 'normal',
             click() {
-                ui.moveSticker(itemName)
+                sendToWindow(win, 'moveSticker', itemName)
             },
         })
         menu.push({
             label: '删除',
             type: 'normal',
             click() {
-                ui.confirmDeleteSticker(itemName)
+                sendToWindow(win, 'confirmDeleteSticker', itemName)
             },
         })
     }
@@ -2225,7 +2418,7 @@ ipcMain.on('popupStickerDirMenu', (event, dirName: string, e) => {
         type: 'normal',
         enabled: dirName !== 'Default',
         click() {
-            ui.confirmDeleteStickerDir(dirName)
+            sendToWindow(win, 'confirmDeleteStickerDir', dirName)
         },
     })
 
@@ -2339,15 +2532,28 @@ ipcMain.on('popupAvatarMenu', async (event, message: Message, room: Room, ev) =>
     menu.append(
         new MenuItem({
             label: `发起私聊`,
-            click: () => ui.startChat(message.senderId, message.username),
+            click: async () => {
+                if (win === getMainWindow()) {
+                    ui.startChat(message.senderId, message.username)
+                    return
+                }
+
+                const room = await getRoom(message.senderId)
+                if (!room) return
+                const { openChatWindow } = await import('../utils/windowManager')
+                const roomName =
+                    room.roomId < 0 && getConfig().removeGroupNameEmotes
+                        ? removeGroupNameEmotes(room.roomName)
+                        : room.roomName
+                await openChatWindow(message.senderId, roomName)
+                if (ui.getSelectedRoomId() === message.senderId) ui.chroom(0)
+            },
         }),
     )
     menu.append(
         new MenuItem({
             label: `查看共同群聊`,
-            click: () => {
-                getMainWindow().webContents.send('showCommonGroups', message.senderId, message.username)
-            },
+            click: () => showCommonGroupsInMainWindow(message.senderId, message.username),
         }),
     )
     menu.append(
@@ -2377,7 +2583,7 @@ ipcMain.on('popupAvatarMenu', async (event, message: Message, room: Room, ev) =>
     menu.append(
         new MenuItem({
             label: `屏蔽此人`,
-            click: () => ui.confirmIgnoreChat({ id: message.senderId, name: message.username }),
+            click: () => sendToWindow(win, 'confirmIgnoreChat', { id: message.senderId, name: message.username }),
         }),
     )
     if (
@@ -2523,13 +2729,7 @@ ipcMain.on(
                 menu.append(
                     new MenuItem({
                         label: '查看共同群聊',
-                        click: () => {
-                            getMainWindow().webContents.send(
-                                'showCommonGroups',
-                                displayId,
-                                remark || name || String(displayId),
-                            )
-                        },
+                        click: () => showCommonGroupsInMainWindow(displayId, remark || name || String(displayId)),
                     }),
                 )
                 menu.append(createSenderMessageSearchMenu(displayId, remark || name || String(displayId), displayId))
@@ -2624,7 +2824,8 @@ ipcMain.on(
         const bounds = win.getContentBounds()
         const pos = { x: e.x - bounds.x, y: e.y - bounds.y }
         const menu = new Menu()
-        const groupId = groupContext?.groupId || 0
+        const groupId = Number(groupContext?.groupId) || 0
+        const hasGroupContext = groupId > 0
         const groupRoomId = groupId > 0 ? -groupId : 0
         const groupRoom = groupRoomId < 0 ? await getRoom(groupRoomId) : null
         const groupRoomName = groupRoom
@@ -2690,20 +2891,14 @@ ipcMain.on(
             menu.append(
                 new MenuItem({
                     label: '查看共同群聊',
-                    click: () => {
-                        getMainWindow().webContents.send(
-                            'showCommonGroups',
-                            displayId,
-                            remark || name || String(displayId),
-                        )
-                    },
+                    click: () => showCommonGroupsInMainWindow(displayId, remark || name || String(displayId)),
                 }),
             )
             menu.append(
                 new MenuItem({
                     label: '查看发言记录',
                     submenu: Menu.buildFromTemplate([
-                        ...(groupContext
+                        ...(hasGroupContext
                             ? [
                                   {
                                       label: '当前群',
@@ -2734,14 +2929,11 @@ ipcMain.on(
             new MenuItem({
                 label: '屏蔽此人',
                 click: () => {
-                    ui.confirmIgnoreChat({
-                        id: displayId,
-                        name: remark,
-                    })
+                    sendToWindow(win, 'confirmIgnoreChat', { id: displayId, name: remark })
                 },
             }),
         )
-        if (groupContext) {
+        if (hasGroupContext) {
             menu.append(
                 new MenuItem({
                     label: '@ TA',
@@ -2750,8 +2942,8 @@ ipcMain.on(
                             text: '@' + (remark || String(displayId)),
                             id: displayId,
                         })
-                        ui.addMessageText('@' + (remark || String(displayId)) + ' ')
-                        ui.openGroupMemberPanel(false)
+                        sendToWindow(win, 'addMessageText', '@' + (remark || String(displayId)) + ' ')
+                        sendToWindow(win, 'openGroupMemberPanel', { shown: false, gin: groupId })
                     },
                 }),
             )
@@ -2760,7 +2952,7 @@ ipcMain.on(
                     label: '戳一戳',
                     click: () => {
                         sendGroupPoke(groupId, displayId)
-                        ui.openGroupMemberPanel(false)
+                        sendToWindow(win, 'openGroupMemberPanel', { shown: false, gin: groupId })
                     },
                 }),
             )

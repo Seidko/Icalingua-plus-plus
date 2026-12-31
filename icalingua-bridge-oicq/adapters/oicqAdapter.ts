@@ -1,18 +1,35 @@
+import type {
+    FlashTransferProtocolClient,
+    FlashTransferRequest,
+    FlashTransferResponse,
+} from '@icalingua/types/FlashTransfer'
+import { flashTransferRequest as runFlashTransferRequest } from '../utils/flashTransfer'
 import MongoStorageProvider from '@icalingua/storage-providers/MongoStorageProvider'
 import RedisStorageProvider from '@icalingua/storage-providers/RedisStorageProvider'
 import SQLStorageProvider from '@icalingua/storage-providers/SQLStorageProvider'
+import {
+    applyGroupReaction,
+    notifyGroupMessageSave,
+    readGroupReactions,
+    sendGroupReaction,
+} from '@icalingua/storage-providers/MessageReactions'
+import { createRecentPrivateMessageDeduplicator } from '@icalingua/storage-providers/MessageId'
+import { removeMessagesFromStorage } from '../utils/removeMessagesHelper'
 import BilibiliMiniApp from '@icalingua/types/BilibiliMiniApp'
 import IgnoreChatInfo from '@icalingua/types/IgnoreChatInfo'
 import LoginForm from '@icalingua/types/LoginForm'
-import Message from '@icalingua/types/Message'
-import MessagePageOptions from '@icalingua/types/MessagePage'
+import Message, { MessageReactionRequest } from '@icalingua/types/Message'
+import MessagePageOptions, { MessagePagination, MessageSearchPagination } from '@icalingua/types/MessagePage'
 import RoamingStamp from '@icalingua/types/RoamingStamp'
-import Room from '@icalingua/types/Room'
+import Room, { RoomNotifyMode } from '@icalingua/types/Room'
 import SearchableFriend from '@icalingua/types/SearchableFriend'
 import SendMessageParams from '@icalingua/types/SendMessageParams'
 import StorageProvider from '@icalingua/types/StorageProvider'
 import StructMessageCard from '@icalingua/types/StructMessageCard'
 import { faceIdToLottie } from '@icalingua/types/LottieFaceType'
+import type { StickerSearchPage } from '@icalingua/types/StickerSearch'
+import { FavoriteRequest, FavoriteResponse, FavoriteProtocolClient } from '@icalingua/types/Favorites'
+import { SelfProfileActionResult, SelfProfileResponse } from '@icalingua/types/SelfProfile'
 import fs from 'fs'
 import crypto from 'crypto'
 import {
@@ -25,6 +42,7 @@ import {
     FriendIncreaseEventData,
     FriendInfo,
     FriendPokeEventData,
+    FriendMessageRefreshEventData,
     FriendRecallEventData,
     GroupAddEventData,
     GroupAdminEventData,
@@ -34,6 +52,7 @@ import {
     GroupMessageEventData,
     GroupMuteEventData,
     GroupPokeEventData,
+    GroupReactionEventData,
     GroupRecallEventData,
     GroupSettingEventData,
     GroupSignEventData,
@@ -56,6 +75,7 @@ import {
     SyncMessageEventData,
     SyncReadedEventData,
     SyncRemarkEventData,
+    LoginAuthEventData,
 } from 'oicq-icalingua-plus-plus'
 import path from 'path'
 import { Socket } from 'socket.io'
@@ -73,11 +93,15 @@ import {
     splitContentByMediaOrder,
 } from '../utils/messageMediaOrder'
 import sleep from '../utils/sleep'
-import { decodeIcalinguaAtName, findIcalinguaAtMarkup } from '../utils/icalinguaAt'
+import { convertLegacyIcalinguaAt, decodeIcalinguaAtName, findIcalinguaAtMarkup } from '../utils/icalinguaAt'
 import ChatGroup from '@icalingua/types/ChatGroup'
 import SpecialFeature from '@icalingua/types/SpecialFeature'
 import formatDuration from '../utils/formatDuration'
 import { deleteUploadedFile, getUploadedFilePath, getUploadedFileName } from '../utils/uploadFileManager'
+import { cleanProfileText } from '../utils/cleanProfileText'
+import { inferNotifyMode, normalizeNotifyMode, notifyModeToPriority, priorityToNotifyMode } from '../utils/notifyMode'
+import { encodeAudioBufferToSilk } from '../utils/silkEncode'
+import md5 from 'md5'
 
 let bot: Client
 let storage: StorageProvider
@@ -93,10 +117,88 @@ let lastReceivedMessageInfo = {
 }
 
 let isAutoFetching = false
+const recentPrivateMessageDeduplicator = createRecentPrivateMessageDeduplicator()
+
+const isValidOicqMessageId = (messageId: unknown): messageId is string => {
+    if (typeof messageId !== 'string') return false
+    const trimmed = messageId.trim()
+    if (!trimmed || /\s/.test(trimmed)) return false
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(trimmed)) return false
+    const len = Buffer.from(trimmed, 'base64').length
+    return len === 17 || len === 21
+}
+
+const sendOnlineState = (target?: Socket) => {
+    clients.sendOnlineData(
+        {
+            online: bot.isOnline(),
+            canSearchEmoticons: typeof bot.searchEmoticons === 'function',
+            canSetMessageReaction: true,
+            canUseFlashTransfer: true,
+            canMigrateLegacyAtMessages: !!storage,
+            nick: bot.nickname,
+            uin: bot.uin,
+            sysInfo: getSysInfo(),
+            bkn: bot.bkn,
+        },
+        target,
+    )
+}
 
 // 群成员信息缓存
 const MEMBER_CACHE_TTL = 5 * 60 * 1000 // 5分钟
 const memberInfoCache = new Map<string, { info: MemberInfo; timestamp: number }>()
+const groupMsgMaskCache = new Map<number, RoomNotifyMode>()
+
+const reportLatestMessageRead = async (roomId: number, messages?: Message[]) => {
+    const list = messages ?? (await storage.fetchMessages(roomId, {}, 10)) ?? []
+    for (let i = list.length - 1; i >= 0; i--) {
+        const id = list[i]?._id
+        if (typeof id === 'string') {
+            adapter.reportRead(id)
+            return
+        }
+    }
+}
+
+const syncQQNotificationSettings = async (): Promise<{ ok: boolean; syncedGroups: number; error?: string }> => {
+    if (!bot || !bot.isOnline() || !storage) {
+        return { ok: false, syncedGroups: 0, error: '当前未登录或存储未就绪' }
+    }
+    try {
+        const { data: masks, error } = await bot.getGroupNotificationSettings()
+        if (error) return { ok: false, syncedGroups: 0, error: error.message }
+        for (const [groupId, mode] of masks) groupMsgMaskCache.set(groupId, mode)
+        const dist: Record<number, number> = { 1: 0, 2: 0, 3: 0, 4: 0 }
+        for (const mode of masks.values()) {
+            dist[mode] = (dist[mode] || 0) + 1
+        }
+        const rooms = await storage.getAllRooms()
+        let syncedGroups = 0
+        for (const room of rooms) {
+            if (room.roomId >= 0) continue
+            const groupId = -room.roomId
+            const mask = masks.get(groupId)
+            if (mask !== undefined && room.notifyMode !== mask) {
+                await storage.updateRoom(room.roomId, {
+                    notifyMode: mask,
+                    priority: notifyModeToPriority(mask, true),
+                })
+                syncedGroups++
+            }
+        }
+        console.log(
+            `[syncQQNotificationSettings] fetched=${masks.size} dist=${JSON.stringify(dist)} updated=${syncedGroups}`,
+        )
+        if (syncedGroups > 0) {
+            await clients.refreshRooms(storage)
+        }
+        return { ok: true, syncedGroups }
+    } catch (error) {
+        console.error('同步 QQ 通知设置失败:', error)
+        return { ok: false, syncedGroups: 0, error: error instanceof Error ? error.message : String(error) }
+    }
+}
 
 type CookiesDomain =
     | 'tenpay.com'
@@ -117,6 +219,7 @@ type CookiesDomain =
 //region event handlers
 const eventHandlers = {
     async onQQMessage(data: MessageEventData | SyncMessageEventData) {
+        if (!recentPrivateMessageDeduplicator.claim(data.message_id)) return
         if (data.time !== lastReceivedMessageInfo.timestamp) {
             lastReceivedMessageInfo.timestamp = data.time
             lastReceivedMessageInfo.id = 0
@@ -142,6 +245,7 @@ const eventHandlers = {
             timestamp: formatDate('hh:mm:ss', now),
             date: formatDate('yyyy/MM/dd', now),
             _id: data.message_id,
+            ...readGroupReactions(data),
             role: (data.sender as MemberBaseInfo).role,
             title: groupId && (<GroupMessageEventData>data).anonymous ? '匿名' : (data.sender as MemberBaseInfo).title,
             files: [],
@@ -168,6 +272,11 @@ const eventHandlers = {
             }
             // create room
             room = createRoom(roomId, roomName)
+            if (groupId && config.autoSyncNotificationSettings === true) {
+                const initialMode = groupMsgMaskCache.get(groupId) ?? ((data as GroupMessageEventData).block ? 3 : 1)
+                room.notifyMode = initialMode
+                room.priority = notifyModeToPriority(initialMode, true)
+            }
             await storage.addRoom(room)
         } else {
             if (!room.roomName.startsWith(roomName) && data.post_type === 'message') {
@@ -190,6 +299,7 @@ const eventHandlers = {
             const regetMsg = await adapter.getMsg(data.message_id)
             if (!regetMsg.error && regetMsg.data) {
                 message.content = ''
+                Object.assign(message, readGroupReactions(regetMsg.data))
                 await processMessage(regetMsg.data.message, message, lastMessage, roomId)
             }
         }
@@ -215,6 +325,7 @@ const eventHandlers = {
         if (message.file && message.file.type.startsWith('image/')) image = message.file.url
         broadcast('notify', {
             priority: room.priority,
+            notifyMode: inferNotifyMode(room),
             roomId,
             at,
             isSelfMsg,
@@ -241,7 +352,11 @@ const eventHandlers = {
         clients.addMessage(room.roomId, message)
         await storage.updateRoom(roomId, room)
         clients.updateRoom(room)
-        storage.addMessage(roomId, message)
+        const saveMessage = storage.addMessage(roomId, message)
+        if ('group_id' in data && data.group_id && data.seqid)
+            notifyGroupMessageSave(storage, data.group_id, data.seqid, saveMessage).catch((error) =>
+                console.error(error),
+            )
         if (config.custom && data.post_type === 'message') {
             try {
                 require('../custom').onMessage(data, bot, { storage, ui: clients })
@@ -249,6 +364,31 @@ const eventHandlers = {
                 clients.messageError('自定义插件出错')
                 console.error(e)
             }
+        }
+    },
+    async onQQMessageRefresh({ message: data }: FriendMessageRefreshEventData) {
+        try {
+            const roomId = data.user_id
+            if (await storage.isChatIgnored(roomId)) return
+            const existing = await storage.getMessage(roomId, data.message_id)
+            if (!existing) return
+
+            const messageId = String(existing._id)
+            const message: Message = {
+                ...existing,
+                content: '',
+                markdown: false,
+                files: [],
+                file: null,
+                button_rows: [],
+            }
+            await processMessage(data.message, message, {}, roomId)
+            const { content, markdown, files, file, button_rows } = message
+            const patch = { content, markdown, files, file, button_rows }
+            await storage.updateMessage(roomId, messageId, patch)
+            clients.renewMessage(roomId, messageId, patch)
+        } catch (error) {
+            console.error(error)
         }
     },
     friendRecall(data: FriendRecallEventData) {
@@ -288,6 +428,11 @@ const eventHandlers = {
             reveal: false,
             recallInfo: JSON.stringify(recallInfo),
         })
+    },
+    groupReaction(data: GroupReactionEventData) {
+        applyGroupReaction(storage, bot.uin, data, clients.renewMessage, (id) => bot.getMsg(id)).catch((error) =>
+            console.error(error),
+        )
     },
     online() {
         clients.setOnline()
@@ -792,10 +937,9 @@ const eventHandlers = {
         //console.log(data)
         clients.sendAddRequest(data)
     },
-    syncRead(data: SyncReadedEventData) {
+    async syncRead(data: SyncReadedEventData) {
         const roomId = data.sub_type === 'group' ? -data.group_id : data.user_id
-        clients.syncRead(roomId)
-        storage.updateRoom(roomId, { unreadCount: 0, at: false, atMessageId: null })
+        await clients.clearRoomUnread(storage, roomId)
     },
     async syncRemark(data: SyncRemarkEventData) {
         if (data.sub_type === 'group') {
@@ -888,21 +1032,29 @@ const eventHandlers = {
         storage.addMessage(roomId, message)
     },
 }
+let initializingStorage = false
 const loginHandlers = {
     async onSucceed() {
+        if (initializingStorage) return
         if (!adapter.loggedIn) {
-            adapter.loggedIn = true
+            initializingStorage = true
             await initStorage()
             attachEventHandler()
-            setInterval(adapter.sendOnlineData, 1000 * 60)
+            adapter.loggedIn = true
+            initializingStorage = false
+            setInterval(() => void adapter.sendOnlineData().catch(console.error), 1000 * 60)
             userConfig.account = loginForm
             saveUserConfig()
         }
-        if (loginForm.onlineStatus) {
-            await bot.setOnlineStatus(loginForm.onlineStatus)
-        }
         console.log('上线成功')
-        adapter.sendOnlineData()
+        void adapter.sendOnlineData().catch((error) => console.error('发送上线数据失败:', error))
+        // 默认关闭自动同步，避免每次重连覆写用户本地的群通知优先级与模式配置
+        if (config.autoSyncNotificationSettings === true) {
+            void syncQQNotificationSettings()
+        }
+        if (loginForm.onlineStatus) {
+            void bot.setOnlineStatus(loginForm.onlineStatus).catch((error) => console.error('设置在线状态失败:', error))
+        }
 
         await sleep(3000)
         await adapter.fetch7DaysHistory()
@@ -910,6 +1062,10 @@ const loginHandlers = {
     verify(data: DeviceEventData) {
         console.log(data)
         broadcast('login-smsCodeVerify', data)
+    },
+    auth(data: LoginAuthEventData) {
+        console.log(data)
+        broadcast('login-verify', data)
     },
     qrcode(data: QrcodeEventData) {
         const url = 'data:image/png;base64,' + data.image.toString('base64')
@@ -984,9 +1140,11 @@ const initStorage = async () => {
 }
 const attachEventHandler = () => {
     bot.on('message', eventHandlers.onQQMessage)
+    bot.on('notice.friend.message_refresh', eventHandlers.onQQMessageRefresh)
     bot.on('sync.message', eventHandlers.onQQMessage)
     bot.on('notice.friend.recall', eventHandlers.friendRecall)
     bot.on('notice.group.recall', eventHandlers.groupRecall)
+    bot.on('notice.group.reaction', eventHandlers.groupReaction)
     bot.on('system.online', eventHandlers.online)
     bot.on('system.offline', eventHandlers.onOffline)
     bot.on('notice.friend.poke', eventHandlers.friendPoke)
@@ -1014,6 +1172,7 @@ const attachLoginHandler = () => {
     bot.on('system.login.error', loginHandlers.onErr)
     bot.on('system.login.device', loginHandlers.verify)
     bot.on('system.login.qrcode', loginHandlers.qrcode)
+    bot.on('system.login.auth', loginHandlers.auth)
 }
 //endregion
 
@@ -1059,19 +1218,31 @@ const processMessageRkey = async (message: Message): Promise<void> => {
     }
 }
 
+// 历史页一次可能包含多张 NT 图片；并发处理但限制凭据刷新请求，避免 Promise.all 瞬间打满 QQ 接口。
+const RKEY_CONCURRENCY = 4
+const processMessagesRkey = async (messages: Message[]): Promise<void> => {
+    let next = 0
+    const worker = async () => {
+        while (next < messages.length) {
+            const index = next++
+            await processMessageRkey(messages[index])
+        }
+    }
+    await Promise.all(Array.from({ length: Math.min(RKEY_CONCURRENCY, messages.length) }, () => worker()))
+}
+
 const adapter = {
+    migrateLegacyAtMessages: () => storage.migrateLegacyAtMessages(),
     loggedIn: false,
     disabledFeatures: [] as SpecialFeature[],
     async getMsgNewURL(id: string, resolve): Promise<string> {
         const history = await adapter.getMsg(id)
         if (history.error) {
             console.log(history.error)
-            if (history.error.message !== 'msg not exists') clients.messageError('错误：' + history.error.message)
             resolve('error')
             return
         }
         const data = history.data
-        console.log(data)
         if (data) {
             const message: Message = {
                 senderId: data.sender.user_id,
@@ -1112,15 +1283,78 @@ const adapter = {
     getGroup(gin: number, resolve: (group: GroupInfo) => any) {
         resolve(bot.gl.get(gin))
     },
-    setGroupKick(gin: number, uin: number): any {
-        bot.setGroupKick(gin, uin)
+    setGroupKick(gin: number, uin: number, rejectAddRequest = false) {
+        bot.setGroupKick(gin, uin, rejectAddRequest)
     },
-    setGroupLeave(gin: number): any {
-        bot.setGroupLeave(gin)
+    setGroupLeave(gin: number, isDismiss = false) {
+        bot.setGroupLeave(gin, isDismiss)
     },
-    setGroupBan(gin: number, uin: number, duration?: number): any {
+    setGroupBan(gin: number, uin: number, duration = 0) {
         if (uin === 0) bot.setGroupWholeBan(gin, duration > 0)
         else bot.setGroupBan(gin, uin, duration)
+    },
+    async setGroupCard(
+        gin: number,
+        uin: number,
+        card: string,
+        resolve: (result: { ok: boolean; error?: string }) => void,
+    ) {
+        const { error } = await bot.setGroupCard(gin, uin, card)
+        resolve({ ok: !error, error: error?.message })
+    },
+    async setGroupAdmin(
+        gin: number,
+        uin: number,
+        enable: boolean,
+        resolve: (result: { ok: boolean; error?: string }) => void,
+    ) {
+        const { error } = await bot.setGroupAdmin(gin, uin, enable)
+        resolve({ ok: !error, error: error?.message })
+    },
+    async setGroupSpecialTitle(
+        gin: number,
+        uin: number,
+        title: string,
+        duration = -1,
+        resolve: (result: { ok: boolean; error?: string }) => void,
+    ) {
+        const { error } = await bot.setGroupSpecialTitle(gin, uin, title, duration)
+        resolve({ ok: !error, error: error?.message })
+    },
+    async setGroupName(gin: number, name: string, resolve: (result: { ok: boolean; error?: string }) => void) {
+        const clean = name.trim()
+        if (!clean) {
+            resolve({ ok: false, error: '群名称不能为空' })
+            return
+        }
+        const { error } = await bot.setGroupName(gin, clean)
+        resolve({ ok: !error, error: error?.message })
+    },
+    async setGroupEssence(
+        gin: number,
+        messageId: string,
+        isSet: boolean,
+        msgSeq: number,
+        msgRandom: number,
+        resolve: (result: { ok: boolean; error?: string }) => void,
+    ) {
+        const { error } = await bot.setGroupEssence(gin, messageId, isSet, msgSeq, msgRandom)
+        resolve({ ok: !error, error: error?.message })
+    },
+    async getGroupEssenceMessages(
+        _gin: number,
+        _pageIndex = 0,
+        _pageSize = 20,
+        resolve: (result: { ok: boolean; messages?: any[]; isEnd?: boolean; error?: string }) => void,
+    ) {
+        resolve({ ok: false, error: '当前 oicq 协议库不支持查询群精华消息' })
+    },
+    async getGroupHonorInfo(
+        _gin: number,
+        _type = 'all',
+        resolve: (result: { ok: boolean; data?: any; error?: string }) => void,
+    ) {
+        resolve({ ok: false, error: '当前 oicq 协议库不支持查询群荣誉' })
     },
     async sendButtonCallback(groupId: number, msgSeq: number, appid: number, id: string, data: string): Promise<void> {
         const ret = await bot.sendButtonCallback(groupId, msgSeq, appid, id, data)
@@ -1181,7 +1415,11 @@ const adapter = {
         let iter: IteratorResult<MemberInfo, MemberInfo> = values.next()
         const all: MemberInfo[] = []
         while (!iter.done) {
-            all.push(iter.value)
+            all.push({
+                ...iter.value,
+                area: cleanProfileText(iter.value.area),
+                sex: cleanProfileText(iter.value.sex) as MemberInfo['sex'],
+            })
             iter = values.next()
         }
         resolve(all)
@@ -1190,7 +1428,19 @@ const adapter = {
         bot.setGroupCard(group, bot.uin, nick)
     },
     async getGroupMemberInfo(group: number, member: number, noCache: boolean, resolve) {
-        resolve((await bot.getGroupMemberInfo(group, member, noCache)).data)
+        const res = await bot.getGroupMemberInfo(group, member, noCache)
+        const info = res?.data
+        if (!info) {
+            resolve(null)
+            return
+        }
+
+        resolve({
+            ...info,
+            area: cleanProfileText(info.area),
+            sex: cleanProfileText(info.sex) as MemberInfo['sex'],
+            level: info.level,
+        })
     },
     async _getGroupMemberInfo(group: number, member: number, noCache: boolean) {
         const cacheKey = `${group}:${member}`
@@ -1227,6 +1477,10 @@ const adapter = {
     async getFriendInfo(user_id: number): Promise<FriendInfo> {
         const friend = bot.fl.get(user_id)
         return friend || ((await bot.getStrangerInfo(user_id)).data as FriendInfo)
+    },
+    async getUserProfile(uin: number, resolve: (profile: any) => any) {
+        const result = await bot.getUserProfile(uin)
+        resolve(result.error ? null : result.data)
     },
     async getIgnoredChats(resolve) {
         resolve(await storage.getIgnoredChats())
@@ -1276,6 +1530,7 @@ const adapter = {
                             return
                         }
                         clients.messageSuccess('文件上传成功')
+                        if (!recentPrivateMessageDeduplicator.claim(data.data.message_id)) return
                         const message: Message = {
                             _id: data.data.message_id,
                             senderId: bot.uin,
@@ -1326,27 +1581,38 @@ const adapter = {
 
         const chain: MessageElem[] = []
         const consumedMedia = new Set<number>()
-        const appendMedia = (index: number) => {
+        const appendMedia = async (index: number): Promise<boolean> => {
             const img = media?.[index]
-            if (!img || consumedMedia.has(index)) return
+            if (!img || consumedMedia.has(index)) return true
             const rawB64 = img.b64 ? img.b64.replace(/^data:.+;base64,/, '') : null
             if (img.type?.startsWith('audio/') && img.fid) {
                 chain.push({
                     type: 'record',
                     data: { file: img.fid },
                 })
-            } else if (img.b64 && img.b64.startsWith('data:audio')) {
-                chain.push({
-                    type: 'record',
-                    data: { file: Buffer.from(rawB64, 'base64') },
-                })
+            } else if (rawB64 && (img.b64?.startsWith('data:audio') || img.type?.startsWith('audio/'))) {
+                try {
+                    const silkBuf = await encodeAudioBufferToSilk(Buffer.from(rawB64, 'base64'))
+                    chain.push({
+                        type: 'record',
+                        data: { file: silkBuf },
+                    })
+                } catch (e) {
+                    console.error('语音 SILK 编码失败:', e)
+                    clients.notifyError({
+                        title: '语音编码失败',
+                        message: e instanceof Error ? e.message : String(e),
+                    })
+                    clients.closeLoading()
+                    return false
+                }
             } else if (img.b64) {
                 chain.push({
                     type: 'image',
                     data: {
                         file: 'base64://' + rawB64,
                         type: sticker ? 'face' : 'image',
-                        url: img.url || img.b64,
+                        ...(img.url ? { url: img.url } : {}),
                     },
                 })
             } else if (img.url) {
@@ -1360,6 +1626,7 @@ const adapter = {
                 })
             }
             consumedMedia.add(index)
+            return true
         }
 
         if (messageType === 'anonymous') {
@@ -1405,6 +1672,9 @@ const adapter = {
                 )
         }
         if (content) {
+            content = convertLegacyIcalinguaAt(content, (index, replacedLength, replacementLength) => {
+                shiftMediaOrdersAfterTextReplacement(media, index, replacedLength, replacementLength)
+            })
             // 转换 @ 标记
             let icalinguaAt = findIcalinguaAtMarkup(content)
             while (icalinguaAt) {
@@ -1461,7 +1731,10 @@ const adapter = {
             for (const part of splitContent) {
                 const mediaIndex = getMediaPartIndex(part)
                 if (mediaIndex !== null) {
-                    appendMedia(mediaIndex)
+                    if (!(await appendMedia(mediaIndex))) {
+                        if (content) clients.addMessageText(content)
+                        return
+                    }
                     continue
                 }
                 const atInfo = at.find((e) => e.text === part)
@@ -1553,7 +1826,12 @@ const adapter = {
             }
         }
         if (media && media.length) {
-            media.forEach((_, index) => appendMedia(index))
+            for (let index = 0; index < media.length; index++) {
+                if (!(await appendMedia(index))) {
+                    if (content) clients.addMessageText(content)
+                    return
+                }
+            }
         } else if (file) {
             chain.push({
                 type: 'image',
@@ -1641,6 +1919,7 @@ const adapter = {
                 sign_api_key: form.signAPIKey,
                 force_algo_T544: form.forceAlgoT544,
                 useNT: form.useNT,
+                forceWt: form.forceWt,
                 apk_info: Number(form.protocol) === -1 ? apkInfo : undefined,
             })
             _sendPrivateMsg = bot.sendPrivateMsg
@@ -1648,6 +1927,7 @@ const adapter = {
                 if (typeof message === 'string') message = [{ type: 'text', data: { text: message } }]
                 let data = await _sendPrivateMsg.call(bot, user_id, message, auto_escape)
                 if (user_id === bot.uin || user_id === 3636666661 || data.error) return data
+                if (!recentPrivateMessageDeduplicator.claim(data.data.message_id)) return data
 
                 let custom_room = await storage.getRoom(user_id)
                 if (!custom_room) {
@@ -1657,38 +1937,49 @@ const adapter = {
                     custom_room = createRoom(user_id, roomName)
                     await storage.addRoom(custom_room)
                 }
-                const _message: Message = {
-                    _id: '',
-                    senderId: bot.uin,
-                    username: 'You',
-                    content: '',
-                    timestamp: formatDate('hh:mm:ss'),
-                    date: formatDate('yyyy/MM/dd'),
-                    files: [],
-                }
-                const lastMessage = {
-                    content: '',
-                    timestamp: formatDate('hh:mm'),
-                    username: 'You',
-                    userId: bot.uin,
-                }
-                try {
-                    await processMessage(message, _message, lastMessage, user_id)
-                } catch (e) {
-                    console.error(e)
-                }
-                custom_room.lastMessage = lastMessage
-                _message._id = data.data.message_id
                 const parsed = Buffer.from(data.data.message_id, 'base64')
                 const _time = parsed.readUInt32BE(12)
                 if (_time !== lastReceivedMessageInfo.timestamp) {
                     lastReceivedMessageInfo.timestamp = _time
                     lastReceivedMessageInfo.id = 0
                 }
-                custom_room.utime = _time * 1000 + lastReceivedMessageInfo.id
-                _message.time = _time * 1000 + lastReceivedMessageInfo.id
-                _message.timestamp = formatDate('hh:mm:ss', new Date(_time * 1000))
+                const messageTime = _time * 1000 + lastReceivedMessageInfo.id
                 lastReceivedMessageInfo.id++
+                const messageDate = new Date(_time * 1000)
+
+                const _message: Message = {
+                    _id: data.data.message_id,
+                    senderId: bot.uin,
+                    username: 'You',
+                    content: '',
+                    time: messageTime,
+                    timestamp: formatDate('hh:mm:ss', messageDate),
+                    date: formatDate('yyyy/MM/dd', messageDate),
+                    files: [],
+                }
+                const lastMessage = {
+                    content: '',
+                    timestamp: formatDate('hh:mm', messageDate),
+                    username: 'You',
+                    userId: bot.uin,
+                }
+                try {
+                    await processMessage(message, _message, lastMessage, user_id)
+                    if (_message.content === '[无法处理的语音]undefined') {
+                        const regetMsg = await adapter.getMsg(data.data.message_id)
+                        if (!regetMsg.error && regetMsg.data) {
+                            _message.content = ''
+                            _message.files = []
+                            _message.file = null
+                            lastMessage.content = ''
+                            await processMessage(regetMsg.data.message, _message, lastMessage, user_id)
+                        }
+                    }
+                } catch (e) {
+                    console.error(e)
+                }
+                custom_room.lastMessage = lastMessage
+                custom_room.utime = messageTime
                 clients.updateRoom(custom_room)
                 clients.addMessage(custom_room.roomId, _message)
                 storage.addMessage(user_id, _message)
@@ -1698,6 +1989,7 @@ const adapter = {
                 })
                 return data
             }
+            bot['euin'] = md5(md5(String(form.username) + 'icalingua') + 'icalingua++')
             bot.setMaxListeners(233)
             attachLoginHandler()
             if (config.custom) {
@@ -1731,11 +2023,7 @@ const adapter = {
     ) {
         const initialPage = !options?.before && !options?.after
         if (initialPage) {
-            storage.updateRoom(roomId, {
-                unreadCount: 0,
-                at: false,
-                atMessageId: null,
-            })
+            void clients.clearRoomUnread(storage, roomId).catch(console.error)
             if (roomId < 0) {
                 const gid = -roomId
                 const group = bot.gl.get(gid)
@@ -1752,25 +2040,22 @@ const adapter = {
         }
         const messages = (await storage.fetchMessages(roomId, options || {}, 20)) || []
         // 替换消息中的 rkey
-        for (const message of messages) {
-            await processMessageRkey(message)
+        await processMessagesRkey(messages)
+        if (messages.length && initialPage) {
+            void reportLatestMessageRead(roomId, messages).catch(console.error)
         }
-        if (messages.length && initialPage && typeof messages[messages.length - 1]._id === 'string')
-            adapter.reportRead(<string>messages[messages.length - 1]._id)
         callback(messages)
     },
     async fetchImageMessages(
         roomId: number,
-        offset: number,
+        pagination: MessagePagination,
         endTime: number | undefined,
         client: Socket,
         callback: (arg0: Message[]) => void,
     ) {
-        const messages = (await storage.fetchImageMessages(roomId, offset, 30, endTime)) || []
+        const messages = (await storage.fetchImageMessages(roomId, pagination, 30, endTime)) || []
         // 替换消息中的 rkey
-        for (const message of messages) {
-            await processMessageRkey(message)
-        }
+        await processMessagesRkey(messages)
         callback(messages)
     },
     async fetchMessagesAround(
@@ -1783,9 +2068,7 @@ const adapter = {
     ) {
         const messages = (await storage.fetchMessagesAround(roomId, messageId, before, after)) || []
         // 替换消息中的 rkey
-        for (const message of messages) {
-            await processMessageRkey(message)
-        }
+        await processMessagesRkey(messages)
         callback(messages)
     },
     async markMessageUnread(roomId: number, messageId: string, callback: (unreadCount: number) => void) {
@@ -1794,8 +2077,12 @@ const adapter = {
             if (!room) return callback(0)
             const unreadCount = await storage.countUnreadMessagesFrom(roomId, messageId)
             if (!unreadCount) return callback(0)
-            await storage.updateRoom(roomId, { unreadCount, at: false, atMessageId: null })
-            callback(unreadCount)
+            const updated = await clients.updateRoomSettings(storage, roomId, {
+                unreadCount,
+                at: false,
+                atMessageId: null,
+            })
+            callback(updated?.unreadCount || 0)
         } catch (error) {
             console.error('Failed to mark message unread', error)
             callback(0)
@@ -1811,21 +2098,21 @@ const adapter = {
     async fetchMessagesBySender(
         roomId: number,
         senderId: number,
-        offset: number,
+        pagination: MessagePagination,
+        snapshotTime: number | undefined,
         client: Socket,
         callback: (arg0: Message[]) => void,
     ) {
-        const messages = (await storage.fetchMessagesBySender(roomId, String(senderId), offset, 20)) || []
+        const messages =
+            (await storage.fetchMessagesBySender(roomId, String(senderId), pagination, 20, snapshotTime)) || []
         // 替换消息中的 rkey
-        for (const message of messages) {
-            await processMessageRkey(message)
-        }
+        await processMessagesRkey(messages)
         callback(messages)
     },
     async searchMessages(
         roomId: number,
         keyword: string,
-        offset: number,
+        pagination: MessageSearchPagination,
         senderId: number | undefined,
         startTime: number | undefined,
         endTime: number | undefined,
@@ -1836,30 +2123,45 @@ const adapter = {
             (await storage.searchMessages(
                 roomId,
                 keyword,
-                offset,
+                pagination,
                 20,
                 senderId === undefined ? undefined : String(senderId),
                 startTime,
                 endTime,
             )) || []
         // 替换消息中的 rkey
-        for (const message of messages) {
-            await processMessageRkey(message)
-        }
+        await processMessagesRkey(messages)
         callback(messages)
     },
     reLogin() {
         bot.login()
     },
-    updateRoom(roomId: number, room: object) {
-        if (!storage) return
-        return storage.updateRoom(roomId, room)
+    updateRoom(roomId: number, room: Partial<Room>) {
+        if (room?.unreadCount === 0 && room.at === false && room.atMessageId === null) {
+            void reportLatestMessageRead(roomId).catch(console.error)
+        }
+        return clients.applyRoomUpdate(storage, roomId, room)
     },
-    updateChatGroup(name: string, chatGroup: ChatGroup) {
-        return storage.updateChatGroup(name, chatGroup)
+    async updateChatGroup(name: string, chatGroup: ChatGroup) {
+        await storage.updateChatGroup(name, chatGroup)
+        await clients.refreshChatGroups(storage)
     },
     updateMessage(roomId: number, messageId: string, message: object) {
         return storage.updateMessage(roomId, messageId, message)
+    },
+    async searchEmoticons(keyword: string, cursor: string): Promise<StickerSearchPage> {
+        const response = await bot.searchEmoticons(keyword, {
+            session_info: cursor ? Buffer.from(cursor, 'base64') : undefined,
+        })
+        if (response.status !== 'ok') throw new Error(response.error?.message || '搜索表情失败')
+        const page = response.data
+        return {
+            items: page.items.map(({ image, thumbnail }) => ({ url: image.url, thumbnail: thumbnail.url })),
+            nextCursor: page.has_more ? page.session_info.toString('base64') : '',
+        }
+    },
+    setMessageReaction(request: MessageReactionRequest) {
+        return sendGroupReaction(bot, request)
     },
     async sendGroupPoke(gin: number, uin: number) {
         const res = await bot.sendGroupPoke(gin, uin)
@@ -1871,8 +2173,9 @@ const adapter = {
     addRoom(room: Room) {
         return storage.addRoom(room)
     },
-    addChatGroup(chatGroup: ChatGroup) {
-        return storage.addChatGroup(chatGroup)
+    async addChatGroup(chatGroup: ChatGroup) {
+        await storage.addChatGroup(chatGroup)
+        await clients.refreshChatGroups(storage)
     },
     async getForwardMsg(resId: string, fileName: string, resolve) {
         const history = await bot.getForwardMsg(resId, fileName || 'MultiMsg')
@@ -1956,11 +2259,37 @@ const adapter = {
         return storage?.close()
     },
     getMessageFromStorage: (roomId: number, msgId: string) => storage.getMessage(roomId, msgId),
-    getMsg: (id: string) => bot.getMsg(id),
+    getMsg: (id: string) =>
+        isValidOicqMessageId(id)
+            ? bot.getMsg(id)
+            : Promise.resolve({
+                  retcode: -1,
+                  status: 'failed',
+                  data: null,
+                  error: { code: -1, message: 'msg not exists' },
+              } as any),
 
     async setRoomPriority(roomId: number, priority: 1 | 2 | 3 | 4 | 5) {
-        await storage.updateRoom(roomId, { priority })
-        clients.setAllRooms(await storage.getAllRooms())
+        const room = await storage.getRoom(roomId)
+        const notifyMode = priorityToNotifyMode(priority, room?.notifyMode)
+        if (roomId < 0) {
+            groupMsgMaskCache.set(-roomId, notifyMode)
+        }
+        await clients.updateRoomSettings(storage, roomId, { priority, notifyMode })
+    },
+    async setRoomNotifyMode(roomId: number, notifyMode: RoomNotifyMode) {
+        const isGroup = roomId < 0
+        const normalized = normalizeNotifyMode(notifyMode, isGroup)
+        if (!normalized) return
+        if (isGroup) {
+            groupMsgMaskCache.set(-roomId, normalized)
+        }
+        const priority = notifyModeToPriority(normalized, isGroup)
+        await clients.updateRoomSettings(storage, roomId, { notifyMode: normalized, priority })
+    },
+    supportsNotificationSync: true,
+    async syncNotificationSettings(resolve: (result: { ok: boolean; syncedGroups: number; error?: string }) => void) {
+        resolve(await syncQQNotificationSettings())
     },
     async setRoomAutoDownload(roomId: number, autoDownload: boolean) {
         await storage.updateRoom(roomId, { autoDownload })
@@ -1969,8 +2298,7 @@ const adapter = {
         await storage.updateRoom(roomId, { downloadPath })
     },
     async pinRoom(roomId: number, pin: boolean) {
-        await storage.updateRoom(roomId, { index: pin ? 1 : 0 })
-        clients.setAllRooms(await storage.getAllRooms())
+        await clients.updateRoomSettings(storage, roomId, { index: pin ? 1 : 0 })
     },
     async ignoreChat(data: IgnoreChatInfo) {
         await storage.addIgnoredChat(data)
@@ -1978,11 +2306,11 @@ const adapter = {
     },
     async removeChat(roomId: number) {
         await storage.removeRoom(roomId)
-        clients.setAllRooms(await storage.getAllRooms())
+        await clients.refreshRooms(storage)
     },
     async removeChatGroup(name: string) {
         await storage.removeChatGroup(name)
-        clients.setAllChatGroups(await storage.getAllChatGroups())
+        await clients.refreshChatGroups(storage)
     },
     async deleteMessage(roomId: number, messageId: string) {
         const res = await bot.deleteMsg(messageId)
@@ -1999,7 +2327,13 @@ const adapter = {
     async hideMessage(roomId: number, messageId: string) {
         await storage.updateMessage(roomId, messageId, { hide: true, reveal: false })
     },
+    async removeMessages(roomId: number, messageIds: (string | number)[]) {
+        return removeMessagesFromStorage(storage, roomId, messageIds)
+    },
     async renewMessage(roomId: number, messageId: string, message: Message) {
+        if (!isValidOicqMessageId(messageId)) {
+            return
+        }
         let res = await adapter.getMsg(messageId)
         let messageIdBuf = Buffer.from(messageId, 'base64')
         if (res.error && roomId > 0 && messageIdBuf.length === 17) {
@@ -2020,6 +2354,7 @@ const adapter = {
                 timestamp: message.timestamp,
                 date: message.date,
                 _id: messageId,
+                ...readGroupReactions(data),
                 time: message.time,
                 role: message.role,
                 title: message.title,
@@ -2069,8 +2404,12 @@ const adapter = {
         await storage.updateMessage(roomId, messageId, { hide: false, reveal: true })
     },
     async fetchHistory(messageId: string, roomId: number, currentLoadedMessagesCount: number) {
+        if (!isValidOicqMessageId(messageId)) {
+            clients.messageError('错误：该消息不支持拉取历史记录。')
+            return
+        }
         console.log(`${roomId} 开始拉取消息`)
-        clients.messageSuccess('开始拉取消息')
+        if (!isAutoFetching) clients.messageSuccess('开始拉取消息')
         const messages = []
         let lastMessage = {}
         let lastMessageTime = 0
@@ -2102,6 +2441,7 @@ const adapter = {
                     timestamp: formatDate('hh:mm:ss', new Date(data.time * 1000)),
                     date: formatDate('yyyy/MM/dd', new Date(data.time * 1000)),
                     _id: data.message_id,
+                    ...readGroupReactions(data),
                     time: data.time * 1000,
                     role: (data.sender as MemberBaseInfo).role,
                     title:
@@ -2180,7 +2520,9 @@ const adapter = {
         }
         console.log(`${roomId} 已拉取 ${messages.length} 条消息`)
         let room = await storage.getRoom(roomId)
-        clients.messageSuccess(`${room.roomName}(${Math.abs(roomId)}) 已拉取 ${messages.length} 条消息`)
+        if (!isAutoFetching) {
+            clients.messageSuccess(`${room.roomName}(${Math.abs(roomId)}) 已拉取 ${messages.length} 条消息`)
+        }
         storage
             .fetchMessages(roomId, {}, currentLoadedMessagesCount + 20)
             .then((messages) => clients.setMessages(roomId, messages))
@@ -2252,70 +2594,67 @@ const adapter = {
         const rooms = await storage.getAllRooms()
         const msgIds2Fetch: { id: string; roomId: number; unread?: number }[] = []
         isAutoFetching = true
-        // 先私聊后群聊
-        const now = Date.now() - 3000
-        const dmRooms = rooms
-            .filter((e) => e.roomId > 0 && now - e.utime <= 1000 * 60 * 60 * 24 * 7)
-            .map((e) => e.roomId)
-        for (const roomId of dmRooms) {
-            const buffer = Buffer.alloc(17)
-            const uin = roomId
-            buffer.writeUInt32BE(uin, 0)
-            buffer.writeUInt32BE(Math.floor(now / 1000), 12)
-            msgIds2Fetch.push({
-                id: buffer.toString('base64'),
-                roomId,
-            })
-        }
-        const gRooms = rooms
-            .filter((e) => e.roomId < 0 && now - e.utime <= 1000 * 60 * 60 * 24 * 7)
-            .map((e) => -e.roomId)
-        // 每次取30个群的seq信息
-        for (let i = 0; i < gRooms.length; i += 30) {
-            const seqInfos = await getSeqInfos(gRooms.slice(i, i + 30))
-            for (const j of seqInfos) {
-                const buffer = Buffer.alloc(21)
-                buffer.writeUInt32BE(j.groupId, 0)
-                buffer.writeUInt32BE(j.lastSeq, 8)
+        try {
+            // 先私聊后群聊
+            const now = Date.now() - 3000
+            const dmRooms = rooms
+                .filter((e) => e.roomId > 0 && now - e.utime <= 1000 * 60 * 60 * 24 * 7)
+                .map((e) => e.roomId)
+            for (const roomId of dmRooms) {
+                const buffer = Buffer.alloc(17)
+                const uin = roomId
+                buffer.writeUInt32BE(uin, 0)
+                buffer.writeUInt32BE(Math.floor(now / 1000), 12)
                 msgIds2Fetch.push({
                     id: buffer.toString('base64'),
-                    roomId: -j.groupId,
-                    unread: j.unread,
+                    roomId,
                 })
             }
-            await sleep(50)
-        }
-        for (const i of msgIds2Fetch) {
-            await adapter.fetchHistory(i.id, i.roomId, 0)
-            if (i.unread) {
-                try {
-                    const room = await storage.getRoom(i.roomId)
-                    const unread_change_local = room.unreadCount - rooms.find((e) => e.roomId === i.roomId).unreadCount
-                    if (unread_change_local >= 0) {
-                        room.unreadCount = i.unread + unread_change_local
-                        clients.updateRoom(room)
-                        storage.updateRoom(i.roomId, room)
-                    }
-                } catch (e) {
-                    console.error(e)
+            const gRooms = rooms
+                .filter((e) => e.roomId < 0 && now - e.utime <= 1000 * 60 * 60 * 24 * 7)
+                .map((e) => -e.roomId)
+            // 每次取30个群的seq信息
+            for (let i = 0; i < gRooms.length; i += 30) {
+                const seqInfos = await getSeqInfos(gRooms.slice(i, i + 30))
+                for (const j of seqInfos) {
+                    const buffer = Buffer.alloc(21)
+                    buffer.writeUInt32BE(j.groupId, 0)
+                    buffer.writeUInt32BE(j.lastSeq, 8)
+                    msgIds2Fetch.push({
+                        id: buffer.toString('base64'),
+                        roomId: -j.groupId,
+                        unread: j.unread,
+                    })
                 }
+                await sleep(50)
             }
-            await sleep(100)
+            for (const i of msgIds2Fetch) {
+                await adapter.fetchHistory(i.id, i.roomId, 0)
+                if (i.unread) {
+                    try {
+                        const room = await storage.getRoom(i.roomId)
+                        const unread_change_local =
+                            room.unreadCount - rooms.find((e) => e.roomId === i.roomId).unreadCount
+                        if (unread_change_local >= 0) {
+                            room.unreadCount = i.unread + unread_change_local
+                            clients.updateRoom(room)
+                            storage.updateRoom(i.roomId, room)
+                        }
+                    } catch (e) {
+                        console.error(e)
+                    }
+                }
+                await sleep(100)
+            }
+            clients.messageSuccess('历史消息获取完成')
+            console.log('历史消息获取完成')
+        } finally {
+            isAutoFetching = false
         }
-        isAutoFetching = false
-        clients.messageSuccess('历史消息获取完成')
-        console.log('历史消息获取完成')
     },
-    async sendOnlineData() {
-        clients.sendOnlineData({
-            online: bot.getStatus().data.online,
-            nick: bot.nickname,
-            uin: bot.uin,
-            sysInfo: getSysInfo(),
-            bkn: bot.bkn,
-        })
-        clients.setAllRooms(await storage.getAllRooms())
-        clients.setAllChatGroups(await storage.getAllChatGroups())
+    async sendOnlineData(target?: Socket) {
+        sendOnlineState(target)
+        await clients.sendRoomSnapshot(storage, target)
     },
     async getRoamingStamp(no_cache: boolean | undefined, cb) {
         const roaming_stamp = (await bot.getRoamingStamp(no_cache)).data || []
@@ -2345,12 +2684,49 @@ const adapter = {
         cb(ret_msg)
     },
 
-    async handleRequest(type: 'friend' | 'group', flag: string, accept: boolean = true) {
-        switch (type) {
-            case 'friend':
-                return await bot.setFriendAddRequest(flag, accept)
-            case 'group':
-                return await bot.setGroupAddRequest(flag, accept)
+    async handleRequest(
+        type: 'friend' | 'group',
+        flag: string,
+        accept: boolean = true,
+        cb?: (res: { ok: boolean; code?: number; error?: string }) => void,
+    ) {
+        const ack = typeof cb === 'function' ? cb : undefined
+        try {
+            let res: any
+            switch (type) {
+                case 'friend':
+                    res = await bot.setFriendAddRequest(flag, accept)
+                    break
+                case 'group':
+                    res = await bot.setGroupAddRequest(flag, accept)
+                    break
+                default:
+                    ack?.({ ok: false, error: `未知请求类型: ${type}` })
+                    return null
+            }
+            const code =
+                typeof res?.error?.code === 'number'
+                    ? res.error.code
+                    : typeof res?.retcode === 'number'
+                      ? res.retcode
+                      : typeof res?.result === 'number'
+                        ? res.result
+                        : 0
+            if (res?.error || code !== 0) {
+                const errMsg = res?.error?.message || res?.emsg || `错误码 ${code}`
+                console.warn('handleRequest failed:', type, flag, accept, res)
+                clients.messageError(`处理验证请求失败：${errMsg}`)
+                ack?.({ ok: false, code, error: errMsg })
+                return res
+            }
+            ack?.({ ok: true })
+            return res
+        } catch (e: any) {
+            const errMsg = String(e?.message || e)
+            console.error('handleRequest error:', type, flag, accept, e)
+            clients.messageError(`处理验证请求失败：${errMsg}`)
+            ack?.({ ok: false, error: errMsg })
+            return null
         }
     },
     sliderLogin(ticket: string) {
@@ -2427,6 +2803,45 @@ const adapter = {
         else return true
     },
 
+    flashTransferRequest(
+        request: FlashTransferRequest,
+        progress?: (value: number) => void,
+    ): Promise<FlashTransferResponse> {
+        return runFlashTransferRequest(bot as unknown as FlashTransferProtocolClient, request, progress)
+    },
+
+    /** 透传收藏管理动作，并将协议错误转换为可跨 IPC / Bridge 传输的结果。 */
+    async favoritesRequest(request: FavoriteRequest): Promise<FavoriteResponse> {
+        const client = bot as unknown as FavoriteProtocolClient
+        const operations = {
+            list: ['getFavoriteList', [request?.options || {}]],
+            get: ['getFavorite', [request?.cid]],
+            add: ['addFavorite', [request?.favorite]],
+            edit: ['editFavorite', [request?.cid, request?.changes]],
+            delete: ['deleteFavorite', [request?.cid]],
+            groups: ['getFavoriteGroups', []],
+            addGroup: ['addFavoriteGroup', [request?.name]],
+            editGroup: ['editFavoriteGroup', [request?.groupId, request?.name]],
+            deleteGroup: ['deleteFavoriteGroup', [request?.groupId]],
+            move: ['setFavoriteGroup', [request?.cid, request?.groupId]],
+            space: ['getFavoriteSpace', []],
+            fileUrl: ['getFavoriteFileUrl', [request?.cid, request?.fid]],
+        } as const
+        if (!request || !Object.prototype.hasOwnProperty.call(operations, request.action))
+            return { ok: false, error: '无效的收藏操作' }
+        const [method, args] = operations[request.action]
+        if (!client || typeof client[method] !== 'function')
+            return { ok: false, error: '当前协议库不支持收藏管理，请更新 oicq 后重新登录' }
+        try {
+            const result = await client[method].apply(client, args)
+            if (result.retcode !== 0)
+                return { ok: false, error: result.error?.message || '收藏操作失败', code: result.error?.code }
+            return { ok: true, data: result.data }
+        } catch (error) {
+            return { ok: false, error: error instanceof Error ? error.message : '收藏操作失败' }
+        }
+    },
+
     async getLoginDevices(cb) {
         const devices = await bot.getDevLoginInfo()
         if (devices.error) {
@@ -2441,6 +2856,38 @@ const adapter = {
 
     getPrivateFileUrl(fileId: string, cb): any {
         throw new Error('Not implemented')
+    },
+
+    async getSelfProfile(resolve: (result: SelfProfileResponse) => void) {
+        const { data, error } = await bot.getUserProfile(bot.uin)
+        if (error) {
+            resolve({ ok: false, error: error.message })
+            return
+        }
+        resolve({ ok: true, profile: { uin: bot.uin, nickname: data.nickname, signature: data.signature } })
+    },
+    async setSelfNickname(newNick: string, resolve: (result: SelfProfileActionResult) => void) {
+        const clean = newNick.trim()
+        if (!clean) {
+            resolve({ ok: false, error: '昵称不能为空' })
+            return
+        }
+        const { error } = await bot.setNickname(clean)
+        if (error) {
+            resolve({ ok: false, error: error.message })
+            return
+        }
+        Object.assign(bot, { nickname: clean })
+        sendOnlineState()
+        resolve({ ok: true })
+    },
+    async setSelfSignature(signature: string, resolve: (result: SelfProfileActionResult) => void) {
+        const { error } = await bot.setSignature(signature)
+        resolve({ ok: !error, error: error?.message })
+    },
+    async setSelfAvatar(file: Buffer | string, resolve: (result: SelfProfileActionResult) => void) {
+        const { error } = await bot.setPortrait(file)
+        resolve({ ok: !error, error: error?.message })
     },
 }
 

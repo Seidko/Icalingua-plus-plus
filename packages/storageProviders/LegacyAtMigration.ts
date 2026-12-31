@@ -53,6 +53,8 @@ const decodeLegacyAtName = (value: string): string => {
 
 type LegacyAtTextReplacementCallback = (index: number, replacedLength: number, replacementLength: number) => void
 
+const yieldToMigrationPeers = (): Promise<void> => new Promise((resolve) => setImmediate(resolve))
+
 /** One-time database migration for the removed URI-encoded At markup. */
 export const migrateLegacyAtContent = (content: unknown, onReplacement?: LegacyAtTextReplacementCallback): string => {
     const source = String(content ?? '')
@@ -170,8 +172,9 @@ export async function runLegacyAtMigration(options: LegacyAtMigrationOptions): P
             })
             const lastTime = normalizedTimes[normalizedTimes.length - 1]
             if (lastTime <= 0) break
-            maxTime = lastTime - 1
-            await new Promise<void>((resolve) => setImmediate(resolve))
+            // Each provider uses a strict upper bound. Keep the preceding millisecond eligible.
+            maxTime = lastTime
+            await yieldToMigrationPeers()
         }
 
         if (options.isClosed()) return

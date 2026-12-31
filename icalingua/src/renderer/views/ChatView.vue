@@ -1,125 +1,151 @@
 <template>
     <div ondragstart="return false">
-        <Multipane class="el-main" @paneResize="roomPanelResize" @paneResizeStop="roomPanelResizeStop">
-            <!-- main chat view -->
-            <el-aside
-                width="65px"
-                class="chat-groups-container"
-                v-if="!disableChatGroups"
-                v-show="!useSinglePanel || !showSinglePanel || (showSinglePanel && showPanel === 'contact')"
-            >
-                <div class="head">
-                    <el-popover placement="right-end" :title="username" trigger="hover" :content="`${account}`">
-                        <a slot="reference" @click="chroom(account)" style="cursor: pointer">
-                            <el-avatar :src="getAvatarUrl(account)" />
-                        </a>
-                    </el-popover>
-                </div>
-                <!-- chat groups -->
-                <div class="chat-group-wrapper">
-                    <div
-                        class="chat-group"
-                        ref="chatGroupContainer"
-                        @scroll="onChatGroupScroll"
-                        @mousedown="handleMouseDown"
-                    >
-                        <SideBarIcon
-                            icon="el-icon-chat-square"
-                            name="All Chats"
-                            title="查看所有会话"
-                            :selected="selectedChatGroup === 'chats'"
-                            :redPoint="chatGroupsUnreadCount['chats']"
-                            @click="selectChatGroup('chats')"
-                        />
-                        <SideBarIcon
-                            name="Group"
-                            title="查看所有群聊"
-                            :selected="selectedChatGroup === 'group'"
-                            :redPoint="chatGroupsUnreadCount['group']"
-                            @click="selectChatGroup('group')"
-                        >
-                            <GroupChatIcon slot="icon" />
-                        </SideBarIcon>
-                        <SideBarIcon
-                            icon="el-icon-user"
-                            name="Private"
-                            title="查看所有私聊"
-                            :selected="selectedChatGroup === 'private'"
-                            :redPoint="chatGroupsUnreadCount['private']"
-                            @click="selectChatGroup('private')"
-                        />
-                        <SideBarIcon
-                            v-for="chatGroup in chatGroups"
-                            :key="chatGroup.name"
-                            icon="el-icon-folder"
-                            :name="chatGroup.name"
-                            :selected="selectedChatGroup === chatGroup.name"
-                            :redPoint="chatGroupsUnreadCount[chatGroup.name]"
-                            @click="selectChatGroup(chatGroup.name)"
-                            :title="`查看分组：${chatGroup.name}`"
-                            @click-middle="removeChatGroup(chatGroup.name)"
-                            @click-right="updateChatGroup(chatGroup.name)"
-                        />
-                        <SideBarIcon
-                            icon="el-icon-edit-outline"
-                            name="Edit"
-                            title="编辑分组"
-                            @click="chatGroupEditorVisible = true"
-                        />
-                        <SideBarIcon
-                            icon="el-icon-s-unfold"
-                            name="Next"
-                            @click="switchUnreadRoom"
-                            v-if="isSteamVrRunning"
-                        />
-                        <div style="height: 10px"></div>
-                    </div>
-                    <div
-                        v-show="showChatGroupScrollbar"
-                        class="custom-scrollbar-group"
-                        :class="{ 'is-dragging': chatGroupIsDragging }"
-                        @mousedown.prevent="onGroupTrackMouseDown"
-                    >
-                        <div
-                            ref="chatGroupScrollbarThumb"
-                            class="custom-scrollbar-group-thumb"
-                            :style="{
-                                height: groupThumbHeight + 'px',
-                            }"
-                            @mousedown.prevent.stop="onGroupThumbMouseDown"
-                        />
-                    </div>
-                </div>
-            </el-aside>
+        <Multipane class="el-main glass-chat" @paneResize="roomPanelResize" @paneResizeStop="roomPanelResizeStop">
+            <!-- Keep the resize handle immediately after its target inside the shared surface. -->
             <div
-                class="panel rooms-panel"
-                :class="{ 'avatar-only': roomPanelAvatarOnly, 'is-single': showSinglePanel }"
-                :style="{ width: roomPanelWidth + 'px' }"
-                v-show="!useSinglePanel || !showSinglePanel || (showSinglePanel && showPanel === 'contact')"
-                ref="roomPanel"
+                v-show="!useSinglePanel || !showSinglePanel || showPanel === 'contact'"
+                v-glass-lens="24"
+                class="conversation-pane layout-v"
+                :class="{ 'is-single': showSinglePanel }"
             >
-                <TheRoomsPanel
-                    ref="roomsPanel"
-                    :rooms="visibleRooms"
-                    :selected="selectedRoom"
-                    :priority="priority"
-                    :account="account"
-                    :username="username"
-                    :selectedChatGroup="selectedChatGroup"
-                    :allRooms="rooms"
-                    :disableChatGroups="disableChatGroups"
-                    :roomPanelAvatarOnly="roomPanelAvatarOnly"
-                    :removeGroupNameEmotes="removeGroupNameEmotes"
-                    :usePanguJs="usePanguJsRecv"
-                    @chroom="chroom"
-                    @show-contacts="contactsShown = true"
-                    @update-sorted-rooms="(sortedRooms) => (this.sortedRooms = sortedRooms)"
-                />
+                <el-aside width="65px" class="chat-groups-container" v-if="!disableChatGroups">
+                    <div class="head">
+                        <el-popover placement="right-end" :title="username" trigger="hover" :content="`${account}`">
+                            <a
+                                slot="reference"
+                                @click="
+                                    forwardShown
+                                        ? toggleForwardTarget({ id: account, name: username })
+                                        : chroom(account)
+                                "
+                                style="cursor: pointer"
+                                :class="{ 'self-forward-selected': forwardShown && forwardTargetIds.includes(account) }"
+                            >
+                                <el-avatar :src="getAvatarUrl(account)" />
+                            </a>
+                        </el-popover>
+                    </div>
+                    <!-- chat groups -->
+                    <div class="chat-group-wrapper">
+                        <div
+                            class="chat-group"
+                            ref="chatGroupContainer"
+                            @scroll="onChatGroupScroll"
+                            @mousedown="handleMouseDown"
+                        >
+                            <SideBarIcon
+                                icon="el-icon-chat-square"
+                                name="All Chats"
+                                title="查看所有会话"
+                                :selected="selectedChatGroup === 'chats'"
+                                :redPoint="chatGroupsUnreadCount['chats']"
+                                @click="selectChatGroup('chats')"
+                            />
+                            <SideBarIcon
+                                name="Group"
+                                title="查看所有群聊"
+                                :selected="selectedChatGroup === 'group'"
+                                :redPoint="chatGroupsUnreadCount['group']"
+                                @click="selectChatGroup('group')"
+                            >
+                                <GroupChatIcon slot="icon" />
+                            </SideBarIcon>
+                            <SideBarIcon
+                                icon="el-icon-user"
+                                name="Private"
+                                title="查看所有私聊"
+                                :selected="selectedChatGroup === 'private'"
+                                :redPoint="chatGroupsUnreadCount['private']"
+                                @click="selectChatGroup('private')"
+                            />
+                            <SideBarIcon
+                                v-if="notificationMode === 'qq'"
+                                icon="el-icon-collection"
+                                name="群助手"
+                                title="查看群助手"
+                                :selected="selectedChatGroup === 'assistant'"
+                                :redPoint="chatGroupsUnreadCount['assistant']"
+                                @click="selectChatGroup('assistant')"
+                            />
+                            <SideBarIcon
+                                v-for="chatGroup in chatGroups"
+                                :key="chatGroup.name"
+                                icon="el-icon-folder"
+                                :name="chatGroup.name"
+                                :selected="selectedChatGroup === chatGroup.name"
+                                :redPoint="chatGroupsUnreadCount[chatGroup.name]"
+                                @click="selectChatGroup(chatGroup.name)"
+                                :title="`查看分组：${chatGroup.name}`"
+                                @click-middle="removeChatGroup(chatGroup.name)"
+                                @click-right="updateChatGroup(chatGroup.name)"
+                            />
+                            <SideBarIcon
+                                icon="el-icon-edit-outline"
+                                name="Edit"
+                                title="编辑分组"
+                                @click="chatGroupEditorVisible = true"
+                            />
+                            <SideBarIcon
+                                icon="el-icon-s-unfold"
+                                name="Next"
+                                @click="switchUnreadRoom"
+                                v-if="isSteamVrRunning"
+                            />
+                            <div style="height: 10px"></div>
+                        </div>
+                        <div
+                            v-show="showChatGroupScrollbar"
+                            class="custom-scrollbar-group"
+                            :class="{ 'is-dragging': chatGroupIsDragging }"
+                            @mousedown.prevent="onGroupTrackMouseDown"
+                        >
+                            <div
+                                ref="chatGroupScrollbarThumb"
+                                class="custom-scrollbar-group-thumb"
+                                :style="{
+                                    height: groupThumbHeight + 'px',
+                                }"
+                                @mousedown.prevent.stop="onGroupThumbMouseDown"
+                            />
+                        </div>
+                    </div>
+                </el-aside>
+                <div
+                    class="panel rooms-panel"
+                    :class="{ 'avatar-only': roomPanelAvatarOnly, 'is-single': showSinglePanel }"
+                    :style="{ width: roomPanelWidth + 'px' }"
+                    ref="roomPanel"
+                >
+                    <TheRoomsPanel
+                        ref="roomsPanel"
+                        :rooms="visibleRooms"
+                        :selected="selectedRoom"
+                        :priority="priority"
+                        :notificationMode="notificationMode"
+                        :account="account"
+                        :username="username"
+                        :selectedChatGroup="selectedChatGroup"
+                        :allRooms="rooms"
+                        :disableChatGroups="disableChatGroups"
+                        :roomPanelAvatarOnly="roomPanelAvatarOnly"
+                        :removeGroupNameEmotes="removeGroupNameEmotes"
+                        :usePanguJs="usePanguJsRecv"
+                        :selectionMode="forwardShown"
+                        :selectedTargetIds="forwardTargetIds"
+                        @chroom="chroom"
+                        @toggle-target="toggleForwardTarget"
+                        @show-contacts="contactsShown = true"
+                        @update-sorted-rooms="(sortedRooms) => (this.sortedRooms = sortedRooms)"
+                    />
+                </div>
+                <MultipaneResizer style="z-index: 3" />
             </div>
-            <MultipaneResizer style="z-index: 3" />
             <div
                 class="chat-area"
-                v-show="!useSinglePanel || !showSinglePanel || (showSinglePanel && showPanel === 'chat')"
+                v-show="
+                    (!useSinglePanel || !showSinglePanel || (showSinglePanel && showPanel === 'chat')) &&
+                    !(useSinglePanel && showSinglePanel && forwardShown)
+                "
             >
                 <div style="flex: 1; min-width: 0; min-height: 0; position: relative" class="vac-card-window">
                     <div class="pace-activity" v-show="loading" />
@@ -182,9 +208,13 @@
                             ;((groupmemberShown = true), (groupmemberPanelGin = -selectedRoom.roomId))
                         "
                         @choose-forward-target="chooseForwardTarget"
+                        @forward-panel-closed="onForwardPanelClosed"
+                        @forward-selection-change="forwardSelectedMessageCount = $event"
+                        @ensure-room="ensureRoom"
                         @start-chat="startChat"
                         @back-contact="closeRoom"
                         @open-choose-file-type="openChooseFileType"
+                        @request-remove-messages="confirmRemoveMessages(selectedRoom.roomId, $event)"
                     >
                         <template v-slot:menu-icon>
                             <i class="el-icon-more"></i>
@@ -227,17 +257,18 @@
                 <template v-if="stickerPanelBottom">
                     <div
                         class="sticker-bottom-resizer"
-                        v-show="panel && selectedRoomId"
+                        v-show="panel && selectedRoomId && !forwardShown"
                         @mousedown="startStickerHeightResize"
                     ></div>
                     <transition name="vac-stickers-panel-bottom">
                         <div
-                            v-show="panel && selectedRoomId"
+                            v-show="panel && selectedRoomId && !forwardShown"
+                            v-glass-lens="22"
                             class="panel sticker-bottom-container"
                             :style="{ height: stickerPanelHeight + 'px' }"
                         >
                             <Stickers
-                                :open="panel === 'stickers'"
+                                :open="panel === 'stickers' && !forwardShown"
                                 :bottomMode="true"
                                 @send="sendSticker"
                                 @close="panel = ''"
@@ -257,15 +288,16 @@
             </div>
             <!-- 侧边模式（默认）：分隔条 + 右侧表情面板 -->
             <template v-if="!stickerPanelBottom">
-                <MultipaneResizer class="resize-next" v-show="panel && selectedRoomId" />
+                <MultipaneResizer class="resize-next" v-show="panel && selectedRoomId && !forwardShown" />
                 <transition name="vac-stickers-panel-side">
                     <div
                         :style="{ minWidth: '300px', width: '320px', maxWidth: '500px' }"
-                        v-show="panel && selectedRoomId"
+                        v-show="panel && selectedRoomId && !forwardShown"
+                        v-glass-lens="22"
                         class="panel panel-right sticker-panel-popup"
                     >
                         <Stickers
-                            :open="panel === 'stickers'"
+                            :open="panel === 'stickers' && !forwardShown"
                             @send="sendSticker"
                             @close="panel = ''"
                             @selectEmoji="
@@ -281,6 +313,40 @@
                     </div>
                 </transition>
             </template>
+            <!-- 右侧转发目标选择面板：独立于表情面板位置，始终展示在右侧 -->
+            <MultipaneResizer
+                class="resize-next"
+                v-show="forwardShown && selectedRoomId && !(useSinglePanel && showSinglePanel)"
+            />
+            <transition name="vac-stickers-panel-side">
+                <div
+                    v-if="forwardShown && selectedRoomId"
+                    :style="
+                        useSinglePanel && showSinglePanel
+                            ? { width: '100%', flex: '1 1 auto' }
+                            : { minWidth: '300px', width: '340px', maxWidth: '520px' }
+                    "
+                    v-glass-lens="22"
+                    class="panel panel-right forward-panel-popup"
+                    :class="{ 'is-single': useSinglePanel && showSinglePanel }"
+                >
+                    <TheForwardPanel
+                        :rooms="rooms"
+                        :chatGroups="chatGroups"
+                        :removeGroupNameEmotes="removeGroupNameEmotes"
+                        :selectedTargets="forwardTargets"
+                        :selectedMessageCount="forwardSelectedMessageCount"
+                        :forwardMulti.sync="forwardMulti"
+                        :forwardAnonymous.sync="forwardAnonymous"
+                        :showRecentTab="useSinglePanel && showSinglePanel"
+                        @toggle-target="toggleForwardTarget"
+                        @remove-target="removeForwardTarget"
+                        @clear-targets="clearForwardTargets"
+                        @cancel="closeForwardTargetPicker(false)"
+                        @confirm="confirmForward"
+                    />
+                </div>
+            </transition>
         </Multipane>
         <el-dialog
             title="You are offline"
@@ -296,14 +362,7 @@
             </span>
         </el-dialog>
         <el-dialog title="联系人" :visible.sync="contactsShown" top="5vh" class="dialog">
-            <TheContactsPanel @dblclick="startChat" :removeGroupNameEmotes="removeGroupNameEmotes" />
-        </el-dialog>
-        <el-dialog :title="forwardTitle" :visible.sync="forwardShown" top="5vh" class="dialog">
-            <TheContactsPanel
-                @click="sendForward"
-                :removeGroupNameEmotes="removeGroupNameEmotes"
-                :chatGroups="chatGroups"
-            />
+            <TheContactsPanel @dblclick="startChat" :rooms="rooms" :removeGroupNameEmotes="removeGroupNameEmotes" />
         </el-dialog>
         <el-dialog title="群成员" :visible.sync="groupmemberShown" top="5vh" class="dialog">
             <TheGroupMemberPanel
@@ -314,8 +373,9 @@
             />
         </el-dialog>
         <CommonGroupsDialog @chroom="chroom" />
+        <StickerMoveDialog ref="stickerMoveDialog" />
         <DialogAskCheckUpdate :show.sync="dialogAskCheckUpdateVisible" />
-        <el-dialog title="发送骰子" :visible.sync="sendDiceShown">
+        <el-dialog custom-class="random-choice-dialog" title="发送骰子" :visible.sync="sendDiceShown">
             <div class="random-select">
                 <el-button @click="sendDice(1)">1</el-button>
                 <el-button @click="sendDice(2)">2</el-button>
@@ -330,7 +390,7 @@
                 <el-button type="primary" @click="sendDice(0)">随机</el-button>
             </span>
         </el-dialog>
-        <el-dialog title="发送猜拳" :visible.sync="sendRpsShown">
+        <el-dialog custom-class="random-choice-dialog" title="发送猜拳" :visible.sync="sendRpsShown">
             <div class="random-select">
                 <el-button @click="sendRps(1)">石头</el-button>
                 <el-button @click="sendRps(2)">剪刀</el-button>
@@ -343,6 +403,7 @@
             </span>
         </el-dialog>
         <el-dialog
+            custom-class="file-choice-dialog"
             :title="tempFileName"
             :visible.sync="chooseFileTypeShown"
             :close-on-click-modal="false"
@@ -360,6 +421,7 @@
 <script lang="js">
 import Room from '../components/vac-mod/ChatWindow/Room/Room.vue'
 import Stickers from '../components/Stickers.vue'
+import StickerMoveDialog from '../components/StickerMoveDialog.vue'
 import DialogAskCheckUpdate from '../components/DialogAskCheckUpdate.vue'
 import CommonGroupsDialog from '../components/CommonGroupsDialog.vue'
 import { Multipane, MultipaneResizer } from '../components/multipane'
@@ -368,6 +430,7 @@ import SideBarIcon from '../components/SideBarIcon.vue'
 import GroupChatIcon from '../components/GroupChatIcon.vue'
 import TheRoomsPanel from '../components/TheRoomsPanel.vue'
 import TheContactsPanel from '../components/TheContactsPanel.vue'
+import TheForwardPanel from '../components/TheForwardPanel.vue'
 import TheGroupMemberPanel from '../components/TheGroupMemberPanel.vue'
 import ProgressBar from '../components/ProgressBar.vue'
 import ChatGroupEditor from '../components/ChatGroupEditor.vue'
@@ -377,9 +440,12 @@ import getAvatarUrl from '../../utils/getAvatarUrl'
 import createRoom from '../../utils/createRoom'
 import removeGroupNameEmotes from '../../utils/removeGroupNameEmotes'
 import groupMemberCache from '../utils/groupMemberCache'
-import { processFiles } from '../utils/processFiles'
+import { buildChooseFileTypeTitle, buildSendMessagePayloads } from '../utils/processFiles'
 import { createRendererLifecycleScope } from '../utils/rendererLifecycleScope'
 import { shouldCountChatGroupUnread } from '../utils/chatGroupUnread'
+import { isRoomBlocked, isRoomInGroupAssistant, isRoomMuted } from '../../utils/notificationMode'
+import { removeForwardTarget, toggleForwardTarget } from '../utils/forwardTarget'
+import { messageIdsEquivalent } from '@icalingua/storage-providers/MessageId'
 import { createRoomUpdateBatch, mergeRoomUpdatesByUtime } from '../utils/roomUpdateBatch'
 import {
     compareMessageOrder,
@@ -399,10 +465,12 @@ export default {
         CommonGroupsDialog,
         Room,
         Stickers,
+        StickerMoveDialog,
         SideBarIcon,
         GroupChatIcon,
         TheRoomsPanel,
         TheContactsPanel,
+        TheForwardPanel,
         TheGroupMemberPanel,
         Multipane,
         MultipaneResizer,
@@ -432,6 +500,7 @@ export default {
             reconnecting: false,
             username: '',
             priority: 3,
+            notificationMode: 'priority',
             isSteamVrRunning: false,
             theme: 'default',
             loading: false,
@@ -449,6 +518,8 @@ export default {
             forwardShown: false,
             forwardMulti: false,
             forwardAnonymous: false,
+            forwardTargets: [],
+            forwardSelectedMessageCount: 0,
             lastUnreadCount: 0,
             unreadDividerCount: 0,
             unreadDividerTargetId: null,
@@ -509,9 +580,14 @@ export default {
         this.lifecycleScope.addCleanup(roomUpdateBatch.clear)
         //region set status
         const STORE_PATH = await ipc.getStorePath()
-        const ver = await ipc.getVersion()
-        this.dbUpgrade = await ipc.getDbUpgradeProgress()
-        const settings = await ipc.getSettings()
+        const [ver, dbUpgrade, settings, notificationStatus] = await Promise.all([
+            ipc.getVersion(),
+            ipc.getDbUpgradeProgress(),
+            ipc.getSettings(),
+            ipc.getNotificationStatus(),
+        ])
+        this.dbUpgrade = dbUpgrade
+        this.notificationMode = notificationStatus?.effectiveMode || 'priority'
         this.linkify = settings.linkify
         this.disableChatGroups = settings.disableChatGroups
         this.disableChatGroupsRedPoint = settings.disableChatGroupsRedPoint
@@ -534,10 +610,12 @@ export default {
             e.stopPropagation()
         })
         this.lifecycleScope.onEvent(document, 'click', (e) => {
-            const stickers_panel = document.getElementsByClassName('panel panel-right')
+            if (this.panel !== 'stickers' || this.forwardShown) return
+            const stickers_panel = document.getElementsByClassName('sticker-panel-popup')
             const vac_room_footer = document.getElementsByClassName('vac-room-footer')
             if (
                 stickers_panel.length > 0 &&
+                vac_room_footer.length > 0 &&
                 !stickers_panel[0].contains(e.target) &&
                 !vac_room_footer[0].contains(e.target) &&
                 getComputedStyle(stickers_panel[0]).right === '15px'
@@ -569,7 +647,8 @@ export default {
                 this.navForwardStack = []
                 if (this.$refs.room.messageReply || this.$refs.room.editAndResend || this.$refs.room.message)
                     this.$refs.room.resetMessage()
-                else if (this.$refs.room.file) this.$refs.room.resetMediaFile()
+                else if (this.$refs.room.files && this.$refs.room.files.length) this.$refs.room.resetMediaFile()
+                else if (this.forwardShown) this.closeForwardTargetPicker(false)
                 else if (this.$refs.room.showForwardPanel) this.$refs.room.closeForwardPanel()
                 else {
                     this.closeRoom()
@@ -594,13 +673,7 @@ export default {
 
                     this.chroom(rooms[newIndex])
                 } else {
-                    let unreadRoom
-                    for (let i = 5; i > 0; i--) {
-                        unreadRoom = (this.visibleRooms.length ? this.visibleRooms : this.rooms).find(
-                            (e) => e.unreadCount && e.priority === i,
-                        )
-                        if (unreadRoom) break
-                    }
+                    const unreadRoom = this.findNextUnreadRoom()
                     if (unreadRoom) this.chroom(unreadRoom)
                 }
             } else if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
@@ -763,6 +836,9 @@ export default {
                 ipc.deleteMessage(roomId, messageId)
             })
         })
+        this.lifecycleScope.onIpc('confirmRemoveMessages', (_, { roomId, messageIds }) => {
+            this.confirmRemoveMessages(roomId, messageIds)
+        })
         this.lifecycleScope.onIpc('confirmDeleteSticker', (_, filename) => {
             this.$confirm('确定删除本 Sticker?', '提示', {
                 confirmButtonText: '确定',
@@ -783,40 +859,8 @@ export default {
                 )
             })
         })
-        this.lifecycleScope.onIpc('moveSticker', async (_, filename) => {
-            /** @type {string} */
-            let value
-            try {
-                ;({ value } = await this.$prompt(
-                    '若目录不存在则会自动创建，留空则移动到默认分类',
-                    '输入 Sticker 分类目录名称',
-                    {
-                        confirmButtonText: '确定',
-                        cancelButtonText: '取消',
-                    },
-                ))
-                value = value ? value.trim() : 'Default'
-            } catch (action) {
-                return
-            }
-            if (value == 'Recent') {
-                this.$message.error('请勿使用这个分类名称')
-                return
-            }
-            const defaultDir = path.join(STORE_PATH, 'stickers')
-            const newDir = value == 'Default' ? defaultDir : path.join(defaultDir, value)
-            try {
-                if (!fs.existsSync(newDir)) {
-                    await fs.promises.mkdir(newDir)
-                }
-                await fs.promises.rename(filename, path.join(newDir, path.basename(filename)))
-            } catch (err) {
-                console.error('Failed to move sticker', filename, 'to', newDir)
-                console.error(err)
-                this.$message.error('移动失败')
-                return
-            }
-            this.$message.success('移动成功')
+        this.lifecycleScope.onIpc('moveSticker', (_, filename) => {
+            this.$refs.stickerMoveDialog?.open(filename)
         })
         this.lifecycleScope.onIpc('sendDice', (_) => {
             this.sendDiceShown = true
@@ -845,6 +889,21 @@ export default {
                     deleted: Date.now(),
                     reveal: false,
                 }))
+        })
+        this.lifecycleScope.onIpc('removeMessages', (_, { roomId, messageIds }) => {
+            if (roomId && roomId !== this.selectedRoomId) return
+            const ids = Array.isArray(messageIds) ? messageIds : []
+            if (!ids.length) return
+            const visibleMatchedIds = this.messages
+                .filter((msg) => msg && ids.some((id) => messageIdsEquivalent(msg._id, id)))
+                .map((msg) => msg._id)
+            if (visibleMatchedIds.length && this.$refs.room?.dissolveMessages) {
+                this.$refs.room.dissolveMessages(visibleMatchedIds, () => {
+                    this.removeMessagesLocally(ids)
+                })
+            } else {
+                this.removeMessagesLocally(ids)
+            }
         })
         this.lifecycleScope.onIpc('hideMessage', (_, messageId) => {
             const index = this.getMessageIndex(messageId)
@@ -909,10 +968,25 @@ export default {
             this.offline = true
         })
         this.lifecycleScope.onIpc('clearCurrentRoomUnread', () => {
-            this.selectedRoom.unreadCount = 0
+            const room = this.selectedRoom
+            roomUpdateBatch.patch(room.roomId, (pendingRoom) => ({
+                ...pendingRoom,
+                unreadCount: 0,
+                at: false,
+                atMessageId: null,
+            }))
+            room.unreadCount = 0
+            room.at = false
+            room.atMessageId = null
             this._recomputeChatGroupsUnreadCount()
         })
         this.lifecycleScope.onIpc('clearRoomUnread', (_, roomId) => {
+            roomUpdateBatch.patch(roomId, (pendingRoom) => ({
+                ...pendingRoom,
+                unreadCount: 0,
+                at: false,
+                atMessageId: null,
+            }))
             const room = this.rooms.find((e) => e.roomId === roomId)
             if (room) {
                 room.unreadCount = 0
@@ -922,6 +996,16 @@ export default {
             }
         })
         this.lifecycleScope.onIpc('updatePriority', (_, p) => (this.priority = p))
+        this.lifecycleScope.onIpc('updateNotificationMode', (_, mode) => {
+            if (mode === 'priority' || mode === 'qq') {
+                this.notificationMode = mode
+            }
+        })
+        this.lifecycleScope.onIpc('updateNotificationCapabilities', (_, caps) => {
+            if (caps?.effectiveMode === 'priority' || caps?.effectiveMode === 'qq') {
+                this.notificationMode = caps.effectiveMode
+            }
+        })
         this.lifecycleScope.onIpc('setAllRooms', (_, p) => {
             roomUpdateBatch.clear()
             this.rooms = p
@@ -1007,6 +1091,67 @@ Chromium ${process.versions.chrome}`
                 }
             }
             this.messageIndex = index
+        },
+        removeMessagesLocally(messageIds) {
+            const ids = Array.isArray(messageIds) ? messageIds : []
+            if (!ids.length) return
+            const matches = (msg) => msg && ids.some((id) => messageIdsEquivalent(msg._id, id))
+            const nextMessages = this.messages.filter((msg) => !matches(msg))
+            if (nextMessages.length !== this.messages.length) {
+                this.messages = nextMessages
+                this.rebuildMessageIndex(nextMessages)
+            }
+            if (this.pendingIncomingMessages.length) {
+                this.pendingIncomingMessages = this.pendingIncomingMessages.filter((msg) => !matches(msg))
+                this.pendingIncomingIds = new Set(this.pendingIncomingMessages.map((msg) => messageIdKey(msg._id)))
+            }
+            if (this.deferredIncomingMessages.length) {
+                this.deferredIncomingMessages = this.deferredIncomingMessages.filter((msg) => !matches(msg))
+                this.deferredIncomingIds = new Set(this.deferredIncomingMessages.map((msg) => messageIdKey(msg._id)))
+            }
+            if (this.$refs.room?.msgsToForward?.length) {
+                this.$refs.room.msgsToForward = this.$refs.room.msgsToForward.filter((msg) => !matches(msg))
+            }
+        },
+        async confirmRemoveMessages(roomId, messageIds) {
+            const ids = Array.from(
+                new Set((Array.isArray(messageIds) ? messageIds : []).filter((id) => id !== undefined && id !== null)),
+            )
+            if (!ids.length) return
+            const count = ids.length
+            const promptText =
+                count === 1
+                    ? '确定彻底删除这条消息吗？删除后将从本地和服务端记录中移除且无法恢复（不会撤回对方已收到的消息）。'
+                    : `确定彻底删除选中的 ${count} 条消息吗？删除后将从本地和服务端记录中移除且无法恢复（不会撤回对方已收到的消息）。`
+            try {
+                await this.$confirm(promptText, '删除消息', {
+                    confirmButtonText: '删除',
+                    confirmButtonClass: 'popup-danger',
+                    cancelButtonText: '取消',
+                    type: 'warning',
+                })
+            } catch {
+                return
+            }
+            const targetRoomId = roomId || this.selectedRoomId
+            const targetDomIds = this.messages
+                .filter((msg) => msg && ids.some((id) => messageIdsEquivalent(msg._id, id)))
+                .map((msg) => msg._id)
+            const commitLocal = () => {
+                this.removeMessagesLocally(ids)
+                if (this.$refs.room?.showForwardPanel) {
+                    this.$refs.room.closeForwardPanel()
+                }
+            }
+            if (targetRoomId === this.selectedRoomId && targetDomIds.length && this.$refs.room?.dissolveMessages) {
+                this.$refs.room.dissolveMessages(targetDomIds, commitLocal)
+            } else {
+                commitLocal()
+            }
+            const res = await ipc.removeMessages(targetRoomId, ids)
+            if (res && res.ok === false) {
+                this.$message.error(res.error || '删除消息失败')
+            }
         },
         getMessageIndex(messageId) {
             const index = this.messageIndex.get(messageIdKey(messageId))
@@ -1173,22 +1318,25 @@ Chromium ${process.versions.chrome}`
             if (this.isInMiddle && roomId === this.selectedRoomId) await this.returnToLatest()
             this.loading = true
 
-            const hasImages = (files || []).some((file) => file.type.includes('image'))
+            const hasImages = (files || []).some((file) => (file.type || '').includes('image'))
             const compressImages = hasImages ? (await ipc.getSettings()).compressImages : false
-            const processed = await processFiles(files || [], (msg) => this.$message.warning(msg), compressImages)
-            const media = [...(extraMedia || []), ...processed.media]
-
-            if (resend) ipc.deleteMessage(roomId, resend)
-            ipc.sendMessage({
+            const payloads = await buildSendMessagePayloads({
                 content,
                 roomId,
-                file: processed.file,
-                replyMessage,
                 room,
-                media,
+                files,
+                extraMedia,
+                replyMessage,
                 sticker,
                 messageType,
+                warnLargeFile: (msg) => this.$message.warning(msg),
+                compressImages,
             })
+
+            if (resend) ipc.deleteMessage(roomId, resend)
+            for (const payload of payloads) {
+                ipc.sendMessage(payload)
+            }
         },
         clearLastUnreadCount() {
             this.lastUnreadCount = 0
@@ -1364,6 +1512,7 @@ Chromium ${process.versions.chrome}`
                 421: 6,
                 431: 6,
                 487: 6,
+                502: 6,
             }
             const getRandomInt = (max) => {
                 return Math.floor(Math.random() * Math.floor(max)) + 1
@@ -1383,16 +1532,18 @@ Chromium ${process.versions.chrome}`
             this.reconnecting = true
             ipc.reLogin()
         },
-        startChat(id, name) {
+        ensureRoom(id, name) {
             let room = this.rooms.find((e) => e.roomId === id)
-            const avatar = getAvatarUrl(id)
-
             if (room === undefined) {
-                // create room
+                const avatar = getAvatarUrl(id)
                 room = createRoom(id, name, avatar)
                 this.rooms = [room, ...this.rooms]
                 ipc.addRoom(room)
             }
+            return room
+        },
+        startChat(id, name) {
+            const room = this.ensureRoom(id, name)
             this.chroom(room)
             this.contactsShown = false
             this.groupmemberShown = false
@@ -1423,6 +1574,7 @@ Chromium ${process.versions.chrome}`
                 ipc.updateRoom(this.selectedRoom.roomId, { at: false, atMessageId: null })
             }
             if (this.selectedRoom.roomId === room.roomId) return
+            if (this.forwardShown) this.closeForwardTargetPicker(true)
             this.unreadDividerCount = Math.max(Number(room.unreadCount) || 0, 0)
             this.unreadDividerSessionGeneration++
             this.unreadDividerTargetId = null
@@ -1569,6 +1721,7 @@ Chromium ${process.versions.chrome}`
             ipc.stopFetchMessage()
         },
         closeRoom() {
+            if (this.forwardShown) this.closeForwardTargetPicker(true)
             this.messageLoadGeneration++
             this.selectedRoomId = 0
             this.cancelPendingIncomingMessages()
@@ -1630,15 +1783,44 @@ Chromium ${process.versions.chrome}`
             removeMoveListener = this.lifecycleScope.onEvent(window, 'mousemove', onMove)
             removeUpListener = this.lifecycleScope.onEvent(window, 'mouseup', onUp)
         },
-        sendForward(id, name) {
-            this.$refs.room.sendForward(id, name, this.forwardMulti, this.forwardAnonymous)
+        toggleForwardTarget(target) {
+            this.forwardTargets = toggleForwardTarget(this.forwardTargets, target)
+        },
+        removeForwardTarget(id) {
+            this.forwardTargets = removeForwardTarget(this.forwardTargets, id)
+        },
+        clearForwardTargets() {
+            this.forwardTargets = []
+        },
+        closeForwardTargetPicker(closeMessageSelection = false) {
             this.forwardShown = false
+            this.forwardTargets = []
+            if (closeMessageSelection && this.$refs.room?.showForwardPanel) {
+                this.$refs.room.closeForwardPanel()
+            }
+        },
+        onForwardPanelClosed() {
+            this.forwardShown = false
+            this.forwardTargets = []
+            this.forwardSelectedMessageCount = 0
+        },
+        confirmForward() {
+            if (!this.forwardTargets.length || !this.$refs.room) return
+            const targetCount = this.forwardTargets.length
+            const targets = this.forwardTargets.slice()
+            const sentCount = this.$refs.room.sendForward(targets, this.forwardMulti, this.forwardAnonymous)
+            this.forwardShown = false
+            this.forwardTargets = []
+            if (sentCount > 0) {
+                this.$message.success(targetCount === 1 ? '已发送转发消息' : `已向 ${targetCount} 个会话发送转发消息`)
+            }
         },
         chooseForwardTarget(multi = true, anonymous = false) {
-            this.forwardShown = true
+            this.panel = ''
             this.forwardMulti = multi
             this.forwardAnonymous = anonymous
-            console.log('forwardMulti', multi, 'forwardAnonymous', anonymous)
+            this.forwardSelectedMessageCount = this.$refs.room?.msgsToForward?.length || 0
+            this.forwardShown = true
         },
         onChatGroupsSaved(newGroups) {
             this.chatGroups = newGroups
@@ -1833,16 +2015,20 @@ Chromium ${process.versions.chrome}`
             }
         },
         chooseFileType(type) {
-            this.chooseFileTypeShown = false
-            this.$refs.room.onFileChange(this.tempFile, type === 'file')
+            const files = this.tempFile
             this.tempFile = null
+            this.chooseFileTypeShown = false
+            if (files && files.length) {
+                this.$refs.room.onFileChange(files, type === 'file')
+            }
         },
-        async openChooseFileType(file) {
-            if (!file) return
-            if ((await ipc.getSettings()).disableChooseFileType) return this.$refs.room.onFileChange(file)
+        async openChooseFileType(files) {
+            const list = Array.from(files || [])
+            if (!list.length) return
+            if ((await ipc.getSettings()).disableChooseFileType) return this.$refs.room.onFileChange(list)
+            this.tempFile = list
+            this.tempFileName = buildChooseFileTypeTitle(list)
             this.chooseFileTypeShown = true
-            this.tempFile = file
-            this.tempFileName = '选择文件 ' + file[0].name + ' 的发送方式'
         },
         selectChatGroup(group) {
             if (this.selectedChatGroup === group) {
@@ -1853,14 +2039,30 @@ Chromium ${process.versions.chrome}`
                 this.selectedChatGroup = group
             }
         },
-        switchUnreadRoom() {
-            let unreadRoom
-            for (let i = 5; i > 0; i--) {
-                unreadRoom = (this.visibleRooms.length ? this.visibleRooms : this.rooms).find(
-                    (e) => e.unreadCount && e.priority === i,
+        findNextUnreadRoom() {
+            const candidates = this.visibleRooms.length ? this.visibleRooms : this.rooms
+            if (this.notificationMode === 'qq') {
+                const unmuted = candidates.find(
+                    (e) => e.unreadCount && !isRoomBlocked(e, 'qq') && !isRoomMuted(e, 'qq', this.priority),
                 )
-                if (unreadRoom) break
+                if (unmuted) return unmuted
+                const mentioned = candidates.find(
+                    (e) =>
+                        e.unreadCount &&
+                        !isRoomBlocked(e, 'qq') &&
+                        (e.at === true || (e.at === 'all' && this.countAtAllInChatGroups)),
+                )
+                if (mentioned) return mentioned
+                return candidates.find((e) => e.unreadCount && !isRoomBlocked(e, 'qq'))
             }
+            for (let i = 5; i > 0; i--) {
+                const unreadRoom = candidates.find((e) => e.unreadCount && e.priority === i)
+                if (unreadRoom) return unreadRoom
+            }
+            return undefined
+        },
+        switchUnreadRoom() {
+            const unreadRoom = this.findNextUnreadRoom()
             if (unreadRoom) this.chroom(unreadRoom)
         },
         /** 重建 roomId → groupNames 反向索引（chatGroups 变化时调用） */
@@ -1889,8 +2091,14 @@ Chromium ${process.versions.chrome}`
             const selectedId = this.selectedRoomId
             for (const e of this.rooms) {
                 if (selectedId && e.roomId === selectedId) continue
-                if (shouldCountChatGroupUnread(e, this.priority, this.countAtAllInChatGroups)) {
-                    unread['chats'] = (unread['chats'] || 0) + 1
+                if (shouldCountChatGroupUnread(e, this.priority, this.countAtAllInChatGroups, this.notificationMode)) {
+                    const inAssistant = isRoomInGroupAssistant(e, this.notificationMode)
+                    if (inAssistant) {
+                        unread['assistant'] = (unread['assistant'] || 0) + 1
+                    }
+                    if (!(inAssistant && !e.index)) {
+                        unread['chats'] = (unread['chats'] || 0) + 1
+                    }
                     if (e.roomId < 0) unread['group'] = (unread['group'] || 0) + 1
                     if (e.roomId > 0) unread['private'] = (unread['private'] || 0) + 1
                     // 反向索引 O(1) 查找该 room 所属的自定义分组
@@ -1916,13 +2124,18 @@ Chromium ${process.versions.chrome}`
         selectedRoom() {
             return this.rooms.find((e) => e.roomId === this.selectedRoomId) || { roomId: 0 }
         },
-        forwardTitle() {
-            return (this.forwardAnonymous ? '隐藏发送者后' : '') + (this.forwardMulti ? '合并' : '逐条') + '转发到...'
+        forwardTargetIds() {
+            return this.forwardTargets.map((item) => item.id)
         },
         visibleRooms() {
             switch (this.selectedChatGroup) {
                 case 'chats':
+                    if (this.notificationMode === 'qq' && !this.disableChatGroups) {
+                        return this.rooms.filter((e) => !(isRoomInGroupAssistant(e, 'qq') && !e.index))
+                    }
                     return this.rooms
+                case 'assistant':
+                    return this.rooms.filter((e) => isRoomInGroupAssistant(e, 'qq'))
                 case 'group':
                     return this.rooms.filter((e) => e.roomId < 0)
                 case 'private':
@@ -2018,6 +2231,12 @@ Chromium ${process.versions.chrome}`
             this._recomputeChatGroupsUnreadCount()
         },
         priority() {
+            this._recomputeChatGroupsUnreadCount()
+        },
+        notificationMode(mode) {
+            if (mode !== 'qq' && this.selectedChatGroup === 'assistant') {
+                this.selectedChatGroup = 'chats'
+            }
             this._recomputeChatGroupsUnreadCount()
         },
     },
@@ -2141,7 +2360,7 @@ main div {
         display: none;
     }
 
-    .panel-right {
+    .sticker-panel-popup {
         position: absolute;
         height: 60vh;
         bottom: 70px;
@@ -2150,10 +2369,23 @@ main div {
         padding: 2px;
         border: var(--chat-border-style);
     }
+
+    .forward-panel-popup:not(.is-single) {
+        position: absolute;
+        top: 0;
+        right: 0;
+        bottom: 0;
+        width: 320px !important;
+        max-width: calc(100% - 80px) !important;
+        z-index: 20;
+    }
+}
+
+.self-forward-selected .el-avatar {
+    box-shadow: 0 0 0 2px var(--glass-accent, var(--chat-icon-color-file, #1976d2));
 }
 
 ::v-deep .el-input__inner {
-    background-color: var(--chat-bg-color-input);
     border: var(--chat-border-style);
 }
 
@@ -2296,40 +2528,6 @@ main div {
             -webkit-appearance: none;
         }
     }
-}
-
-.el-dialog__wrapper .el-dialog .el-dialog__body,
-.el-dialog__header,
-.el-dialog__footer {
-    background-color: var(--panel-background);
-}
-
-.el-dialog__wrapper .el-dialog .el-dialog__title {
-    color: var(--panel-color-name);
-}
-
-.el-message-box__wrapper .el-message-box {
-    background-color: var(--panel-background, #ffffff);
-    border: var(--chat-border-style, 1px solid #e1e4e8);
-}
-
-.el-message-box__wrapper .el-message-box .el-message-box__title {
-    color: var(--panel-color-name, #303133);
-}
-.el-message-box__wrapper .el-message-box .el-message-box__content {
-    color: var(--panel-color-desc, #606266);
-}
-
-.el-notification {
-    background-color: var(--panel-background);
-    border: var(--chat-border-style);
-}
-
-.el-notification .el-notification__group .el-notification__title {
-    color: var(--panel-color-name);
-}
-.el-notification .el-notification__group .el-notification__content {
-    color: var(--panel-color-desc);
 }
 
 .el-notification-progress .el-notification__group {

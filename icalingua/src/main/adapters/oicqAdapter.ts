@@ -1,19 +1,35 @@
+import { SelfProfileActionResult, SelfProfileResponse } from '@icalingua/types/SelfProfile'
+import type {
+    FlashTransferProtocolClient,
+    FlashTransferRequest,
+    FlashTransferResponse,
+} from '@icalingua/types/FlashTransfer'
+import { flashTransferRequest as runFlashTransferRequest } from '../utils/flashTransfer'
 import MongoStorageProvider from '@icalingua/storage-providers/MongoStorageProvider'
 import RedisStorageProvider from '@icalingua/storage-providers/RedisStorageProvider'
 import SQLStorageProvider from '@icalingua/storage-providers/SQLStorageProvider'
+import {
+    applyGroupReaction,
+    notifyGroupMessageSave,
+    readGroupReactions,
+    sendGroupReaction,
+} from '@icalingua/storage-providers/MessageReactions'
+import { createRecentPrivateMessageDeduplicator, messageIdsEquivalent } from '@icalingua/storage-providers/MessageId'
 import Adapter, { CookiesDomain } from '@icalingua/types/Adapter'
 import BilibiliMiniApp from '@icalingua/types/BilibiliMiniApp'
 import IgnoreChatInfo from '@icalingua/types/IgnoreChatInfo'
 import LoginForm from '@icalingua/types/LoginForm'
-import Message from '@icalingua/types/Message'
-import MessagePageOptions from '@icalingua/types/MessagePage'
+import Message, { MessageReactionRequest } from '@icalingua/types/Message'
+import MessagePageOptions, { MessagePagination, MessageSearchPagination } from '@icalingua/types/MessagePage'
 import RoamingStamp from '@icalingua/types/RoamingStamp'
-import Room from '@icalingua/types/Room'
+import Room, { RoomNotifyMode } from '@icalingua/types/Room'
 import SearchableFriend from '@icalingua/types/SearchableFriend'
 import SendMessageParams from '@icalingua/types/SendMessageParams'
 import StorageProvider from '@icalingua/types/StorageProvider'
 import StructMessageCard from '@icalingua/types/StructMessageCard'
 import { faceIdToLottie } from '@icalingua/types/LottieFaceType'
+import type { StickerSearchPage } from '@icalingua/types/StickerSearch'
+import { FavoriteRequest, FavoriteResponse, FavoriteProtocolClient } from '@icalingua/types/Favorites'
 import { app, dialog, Notification as ElectronNotification } from 'electron'
 import { Notification } from 'freedesktop-notifications'
 import fs from 'fs'
@@ -28,6 +44,7 @@ import {
     FriendIncreaseEventData,
     FriendInfo,
     FriendPokeEventData,
+    FriendMessageRefreshEventData,
     FriendRecallEventData,
     Gfs,
     GroupAddEventData,
@@ -38,6 +55,7 @@ import {
     GroupMessageEventData,
     GroupMuteEventData,
     GroupPokeEventData,
+    GroupReactionEventData,
     GroupRecallEventData,
     GroupSettingEventData,
     GroupSignEventData,
@@ -58,16 +76,17 @@ import {
     SyncMessageEventData,
     SyncReadedEventData,
     SyncRemarkEventData,
+    LoginAuthEventData,
 } from 'oicq-icalingua-plus-plus'
 import path from 'path'
 import createRoom from '../../utils/createRoom'
 import formatDate from '../../utils/formatDate'
 import getAvatarUrl from '../../utils/getAvatarUrl'
 import getImageUrlByMd5 from '../../utils/getImageUrlByMd5'
-import getStaticPath from '../../utils/getStaticPath'
 import { newIcalinguaWindow } from '../../utils/IcalinguaWindow'
+import { openSliderCaptcha } from '../utils/sliderCaptcha'
 import sleep from '../../utils/sleep'
-import { decodeIcalinguaAtName, findIcalinguaAtMarkup } from '../../utils/icalinguaAt'
+import { convertLegacyIcalinguaAt, decodeIcalinguaAtName, findIcalinguaAtMarkup } from '../../utils/icalinguaAt'
 import { getUin } from '../ipc/botAndStorage'
 import { download } from '../ipc/downloadManager'
 import { updateAppMenu } from '../ipc/menuManager'
@@ -89,6 +108,7 @@ import { checkUpdate, getCachedUpdate } from '../utils/updateChecker'
 import {
     getMainWindow,
     isAppLocked,
+    isRoomActivelyFocused,
     loadMainWindow,
     sendDatabaseUpgradeProgress,
     sendToLoginWindow,
@@ -103,11 +123,21 @@ import { SliderEventData } from 'oicq-icalingua-plus-plus'
 import removeGroupNameEmotes from '../../utils/removeGroupNameEmotes'
 import { spacingNotification } from '../../utils/panguSpacing'
 import formatDuration from '../../utils/formatDuration'
+import md5 from 'md5'
+import {
+    getEffectiveNotificationMode,
+    normalizeRoomNotifyMode,
+    notifyModeToPriority,
+    priorityToNotifyMode,
+    shouldIncludeUnreadRoom,
+    shouldNotifyIncoming,
+} from '../../utils/notificationMode'
 
 let bot: Client
 let storage: StorageProvider
 let loginForm: LoginForm
 let loginError: boolean = false
+let uploadProgressSeq = 0
 let _sendPrivateMsg: {
     (user_id: number, message: Sendable, auto_escape?: boolean): Promise<Ret<{ message_id: string }>>
 }
@@ -127,9 +157,62 @@ let isAutoFetching = false
 const MEMBER_CACHE_TTL = 5 * 60 * 1000 // 5分钟
 const memberInfoCache = new Map<string, { info: MemberInfo; timestamp: number }>()
 
+const groupMsgMaskCache = new Map<number, RoomNotifyMode>()
+
+const clearLocalRoomUnread = async (roomId: number) => {
+    ui.clearRoomUnread(roomId)
+    await storage.updateRoom(roomId, { unreadCount: 0, at: false, atMessageId: null })
+}
+
+const reportLatestMessageRead = async (roomId: number, messages?: Message[]) => {
+    const list = messages ?? (await storage.fetchMessages(roomId, {}, 10)) ?? []
+    for (let i = list.length - 1; i >= 0; i--) {
+        const id = list[i]?._id
+        if (typeof id === 'string') {
+            adapter.reportRead(id)
+            return
+        }
+    }
+}
+
+const syncQQNotificationSettings = async (): Promise<{ ok: boolean; syncedGroups: number; error?: string }> => {
+    if (!bot || !bot.isOnline() || !storage) {
+        return { ok: false, syncedGroups: 0, error: '当前未登录或存储未就绪' }
+    }
+    try {
+        const { data: masks, error } = await bot.getGroupNotificationSettings()
+        if (error) return { ok: false, syncedGroups: 0, error: error.message }
+        for (const [groupId, mode] of masks) groupMsgMaskCache.set(groupId, mode)
+        const rooms = await storage.getAllRooms()
+        let syncedGroups = 0
+        for (const room of rooms) {
+            if (room.roomId >= 0) continue
+            const groupId = -room.roomId
+            const mask = masks.get(groupId)
+            if (mask !== undefined && room.notifyMode !== mask) {
+                await storage.updateRoom(room.roomId, {
+                    notifyMode: mask,
+                    priority: notifyModeToPriority(mask, true),
+                })
+                syncedGroups++
+            }
+        }
+        if (syncedGroups > 0) {
+            await ui.loadAllRooms(() => storage.getAllRooms())
+        }
+        return { ok: true, syncedGroups }
+    } catch (error) {
+        console.error('同步 QQ 通知设置失败:', error)
+        return { ok: false, syncedGroups: 0, error: error instanceof Error ? error.message : String(error) }
+    }
+}
+
+const recentPrivateMessageDeduplicator = createRecentPrivateMessageDeduplicator()
+
 //region event handlers
 const eventHandlers = {
     async onQQMessage(data: MessageEventData | SyncMessageEventData) {
+        if (!recentPrivateMessageDeduplicator.claim(data.message_id)) return
         if (data.time !== lastReceivedMessageInfo.timestamp) {
             lastReceivedMessageInfo.timestamp = data.time
             lastReceivedMessageInfo.id = 0
@@ -155,6 +238,7 @@ const eventHandlers = {
             timestamp: formatDate('hh:mm:ss', now),
             date: formatDate('yyyy/MM/dd', now),
             _id: data.message_id,
+            ...readGroupReactions(data),
             role: (data.sender as MemberBaseInfo).role,
             title: groupId && (<GroupMessageEventData>data).anonymous ? '匿名' : (data.sender as MemberBaseInfo).title,
             files: [],
@@ -203,6 +287,7 @@ const eventHandlers = {
             const regetMsg = await adapter.getMsg(data.message_id)
             if (!regetMsg.error && regetMsg.data) {
                 message.content = ''
+                Object.assign(message, readGroupReactions(regetMsg.data))
                 await processMessage(regetMsg.data.message, message, lastMessage, roomId)
             }
         }
@@ -223,12 +308,17 @@ const eventHandlers = {
             room.priority = groupId ? 2 : 4
         }
 
+        const cfg = getConfig()
+        const mode = getEffectiveNotificationMode(cfg.notificationMode, true)
         if (
             !isAppLocked() &&
-            (!getMainWindow().isFocused() || !getMainWindow().isVisible() || roomId !== ui.getSelectedRoomId()) &&
-            (room.priority >= getConfig().priority || at === true || (at && !getConfig().disableAtAll)) &&
+            !isRoomActivelyFocused(roomId) &&
+            shouldNotifyIncoming(
+                { roomId, priority: room.priority, notifyMode: room.notifyMode, at },
+                { mode, globalPriority: cfg.priority, disableAtAll: cfg.disableAtAll },
+            ) &&
             !isSelfMsg &&
-            !getConfig().disableNotification
+            !cfg.disableNotification
         ) {
             const notifRoomName =
                 room.roomId < 0 && getConfig().removeGroupNameEmotes
@@ -340,7 +430,7 @@ const eventHandlers = {
             }
         }
 
-        if (room.roomId === ui.getSelectedRoomId() && getMainWindow().isFocused()) {
+        if (isRoomActivelyFocused(room.roomId)) {
             //当前处于此会话界面
             adapter.reportRead(data.message_id)
             room.at = room.at && !isSelfMsg
@@ -365,9 +455,12 @@ const eventHandlers = {
         if (await storage.isChatIgnored(senderId)) message.hide = true
         ui.addMessage(room.roomId, message)
         ui.updateRoom(room)
-        storage.addMessage(roomId, message)
+        const saveMessage = storage.addMessage(roomId, message)
+        if ('group_id' in data && data.group_id && data.seqid)
+            notifyGroupMessageSave(storage, data.group_id, data.seqid, saveMessage).catch((error) =>
+                errorHandler(error, true),
+            )
         await storage.updateRoom(roomId, room)
-        updateTrayIcon()
         if (getConfig().custom && data.post_type === 'message') {
             const custom_path = path.join(app.getPath('userData'), 'custom')
             const requireFunc = eval('require')
@@ -377,6 +470,31 @@ const eventHandlers = {
                 ui.messageError('自定义插件出错')
                 errorHandler(e, true)
             }
+        }
+    },
+    async onQQMessageRefresh({ message: data }: FriendMessageRefreshEventData) {
+        try {
+            const roomId = data.user_id
+            if (await storage.isChatIgnored(roomId)) return
+            const existing = await storage.getMessage(roomId, data.message_id)
+            if (!existing) return
+
+            const messageId = String(existing._id)
+            const message: Message = {
+                ...existing,
+                content: '',
+                markdown: false,
+                files: [],
+                file: null,
+                button_rows: [],
+            }
+            await processMessage(data.message, message, {}, roomId)
+            const { content, markdown, files, file, button_rows } = message
+            const patch = { content, markdown, files, file, button_rows }
+            await storage.updateMessage(roomId, messageId, patch)
+            ui.renewMessage(roomId, messageId, patch)
+        } catch (error) {
+            errorHandler(error, true)
         }
     },
     friendRecall(data: FriendRecallEventData) {
@@ -416,6 +534,11 @@ const eventHandlers = {
             reveal: false,
             recallInfo: JSON.stringify(recallInfo),
         })
+    },
+    groupReaction(data: GroupReactionEventData) {
+        applyGroupReaction(storage, bot.uin, data, ui.renewMessage, (id) => bot.getMsg(id)).catch((error) =>
+            errorHandler(error, true),
+        )
     },
     online() {
         ui.setOnline()
@@ -955,7 +1078,7 @@ const eventHandlers = {
     },
     syncRead(data: SyncReadedEventData) {
         const roomId = data.sub_type === 'group' ? -data.group_id : data.user_id
-        adapter.clearRoomUnread(roomId)
+        void clearLocalRoomUnread(roomId)
     },
     async syncRemark(data: SyncRemarkEventData) {
         if (data.sub_type === 'group') {
@@ -1050,23 +1173,7 @@ const eventHandlers = {
 }
 const loginHandlers = {
     slider(data: SliderEventData) {
-        console.log(data)
-        const veriWin = newIcalinguaWindow({
-            height: 500,
-            width: 500,
-            webPreferences: {
-                nodeIntegration: true,
-                contextIsolation: false,
-            },
-        })
-        const inject = fs.readFileSync(path.join(getStaticPath(), '/sliderinj.js'), 'utf-8')
-        veriWin.webContents.on('did-finish-load', function () {
-            veriWin.webContents.executeJavaScript(inject)
-        })
-        veriWin.loadURL(data.url, {
-            userAgent:
-                'Mozilla/5.0 (Linux; Android 7.1.1; MIUI ONEPLUS/A5000_23_17; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/98.0.4758.102 MQQBrowser/6.2 TBS/046403 Mobile Safari/537.36 V1_AND_SQ_8.9.50_3898_YYB_D QQ/8.9.50.10650 NetType/WIFI WebP/0.3.0 AppId/537155599 Pixel/720 StatusBarHeight/36 SimpleUISwitch/0 QQTheme/1000 StudyMode/0 CurrentMode/0 CurrentFontScale/1.0 GlobalDensityScale/1.0285714 AllowLandscape/false InMagicWin/0',
-        })
+        openSliderCaptcha(data.url, (ticket) => bot.sliderLogin(ticket)).catch((error) => errorHandler(error, true))
     },
     onErr(data: LoginErrorEventData) {
         console.log(data)
@@ -1106,6 +1213,25 @@ const loginHandlers = {
         console.log(data)
         const url = 'data:image/png;base64,' + data.image.toString('base64')
         sendToLoginWindow('qrcodeLogin', url)
+    },
+    auth(data: LoginAuthEventData) {
+        console.log(data)
+        const veriWin = newIcalinguaWindow({
+            height: 500,
+            width: 500,
+            webPreferences: {
+                nodeIntegration: false,
+                contextIsolation: false,
+            },
+        })
+        const inject = `window.__INITIAL_STATE__.deviceInfo = ${JSON.stringify(data.device)};`
+        veriWin.webContents.on('did-finish-load', function () {
+            veriWin.webContents.executeJavaScript(inject)
+        })
+        veriWin.loadURL(data.url)
+        veriWin.on('close', () => {
+            bot.login()
+        })
     },
 }
 //endregion
@@ -1195,9 +1321,11 @@ const initStorage = async () => {
 }
 const attachEventHandler = () => {
     bot.on('message', eventHandlers.onQQMessage)
+    bot.on('notice.friend.message_refresh', eventHandlers.onQQMessageRefresh)
     bot.on('sync.message', eventHandlers.onQQMessage)
     bot.on('notice.friend.recall', eventHandlers.friendRecall)
     bot.on('notice.group.recall', eventHandlers.groupRecall)
+    bot.on('notice.group.reaction', eventHandlers.groupReaction)
     bot.on('system.online', eventHandlers.online)
     bot.on('system.offline', eventHandlers.onOffline)
     bot.on('notice.friend.poke', eventHandlers.friendPoke)
@@ -1225,6 +1353,7 @@ const attachLoginHandler = () => {
     bot.on('system.online', loginHandlers.onSucceed)
     bot.on('system.login.device', loginHandlers.verify)
     bot.on('system.login.qrcode', loginHandlers.qrcode)
+    bot.on('system.login.auth', loginHandlers.auth)
 }
 
 //endregion
@@ -1286,6 +1415,85 @@ interface OicqAdapter extends Adapter {
 }
 
 const adapter: OicqAdapter = {
+    async setGroupCard(gin: number, uin: number, card: string): Promise<{ ok: boolean; error?: string }> {
+        const { error } = await bot.setGroupCard(gin, uin, card)
+        return { ok: !error, error: error?.message }
+    },
+    async setGroupAdmin(gin: number, uin: number, enable: boolean): Promise<{ ok: boolean; error?: string }> {
+        const { error } = await bot.setGroupAdmin(gin, uin, enable)
+        return { ok: !error, error: error?.message }
+    },
+    async setGroupSpecialTitle(
+        gin: number,
+        uin: number,
+        title: string,
+        duration = -1,
+    ): Promise<{ ok: boolean; error?: string }> {
+        const { error } = await bot.setGroupSpecialTitle(gin, uin, title, duration)
+        return { ok: !error, error: error?.message }
+    },
+    async setGroupEssence(
+        gin: number,
+        messageId: string,
+        isSet: boolean,
+        msgSeq?: number,
+        msgRandom?: number,
+    ): Promise<{ ok: boolean; error?: string }> {
+        const { error } = await bot.setGroupEssence(gin, messageId, isSet, msgSeq, msgRandom)
+        return { ok: !error, error: error?.message }
+    },
+    async setGroupName(gin: number, name: string): Promise<{ ok: boolean; error?: string }> {
+        const clean = name.trim()
+        if (!clean) return { ok: false, error: '群名称不能为空' }
+        const { error } = await bot.setGroupName(gin, clean)
+        return { ok: !error, error: error?.message }
+    },
+    async getGroupEssenceMessages(
+        _gin: number,
+        _pageIndex = 0,
+        _pageSize = 20,
+    ): ReturnType<Adapter['getGroupEssenceMessages']> {
+        return { ok: false, error: '当前 oicq 协议库不支持查询群精华消息' }
+    },
+    async getGroupHonorInfo(_gin: number, _type = 'all'): ReturnType<Adapter['getGroupHonorInfo']> {
+        return { ok: false, error: '当前 oicq 协议库不支持查询群荣誉' }
+    },
+    async getSelfProfile(): Promise<SelfProfileResponse> {
+        const { data, error } = await bot.getUserProfile(bot.uin)
+        if (error) return { ok: false, error: error.message }
+        return { ok: true, profile: { uin: bot.uin, nickname: data.nickname, signature: data.signature } }
+    },
+    async setSelfNickname(newNick: string): Promise<SelfProfileActionResult> {
+        const clean = newNick.trim()
+        if (!clean) return { ok: false, error: '昵称不能为空' }
+        const { error } = await bot.setNickname(clean)
+        if (error) return { ok: false, error: error.message }
+        Object.assign(bot, { nickname: clean })
+        await adapter.sendOnlineData()
+        return { ok: true }
+    },
+    async setSelfSignature(signature: string): Promise<SelfProfileActionResult> {
+        const { error } = await bot.setSignature(signature)
+        return { ok: !error, error: error?.message }
+    },
+    async setSelfAvatar(file: Buffer | string): Promise<SelfProfileActionResult> {
+        const { error } = await bot.setPortrait(file)
+        return { ok: !error, error: error?.message }
+    },
+    async getUserProfile(uin: number): ReturnType<Adapter['getUserProfile']> {
+        const { data, error } = await bot.getUserProfile(uin)
+        return error ? null : data
+    },
+
+    canSyncStickers: () => false,
+    async syncStickersNow() {
+        return { ok: false, error: '本地 oicq 模式不支持 Bridge 表情包同步' }
+    },
+    setBridgeStickerSyncEnabled(enabled) {
+        if (enabled) throw new Error('本地 oicq 模式不支持 Bridge 表情包同步')
+    },
+    canMigrateLegacyAtMessages: () => !!storage,
+    migrateLegacyAtMessages: () => storage.migrateLegacyAtMessages(),
     getDisabledFeatures(): Promise<SpecialFeature[]> {
         return Promise.resolve([])
     },
@@ -1293,11 +1501,9 @@ const adapter: OicqAdapter = {
         const history = await adapter.getMsg(id)
         if (history.error) {
             errorHandler(history.error, true)
-            if (history.error.message !== 'msg not exists') ui.messageError('错误：' + history.error.message)
             return 'error'
         }
         const data = history.data
-        console.log(data)
         if (data) {
             const message: Message = {
                 senderId: data.sender.user_id,
@@ -1346,7 +1552,16 @@ const adapter: OicqAdapter = {
     },
     async getUnreadRooms(): Promise<Room[]> {
         const rooms = await storage.getAllRooms()
-        return rooms.filter((e) => e.unreadCount && e.priority >= getConfig().priority)
+        const cfg = getConfig()
+        const mode = getEffectiveNotificationMode(cfg.notificationMode, true)
+        return rooms.filter((e) =>
+            shouldIncludeUnreadRoom(e, {
+                mode,
+                globalPriority: cfg.priority,
+                countAtAll: !cfg.disableAtAll,
+                includeAtInPriority: false,
+            }),
+        )
     },
     setGroupKick(gin: number, uin: number): any {
         bot.setGroupKick(gin, uin)
@@ -1468,13 +1683,14 @@ const adapter: OicqAdapter = {
         }
         ui.sendOnlineData({
             online: bot.isOnline(),
+            canSetMessageReaction: true,
             nick: bot.nickname,
             uin: bot.uin,
             priority: getConfig().priority,
             sysInfo,
             updateCheck: getConfig().updateCheck,
         })
-        ui.setAllRooms(await storage.getAllRooms())
+        await ui.loadAllRooms(() => storage.getAllRooms())
         ui.setAllChatGroups(await storage.getAllChatGroups())
         if (!updateInfo) {
             checkUpdate().then(adapter.sendOnlineData)
@@ -1509,21 +1725,24 @@ const adapter: OicqAdapter = {
         }
         if (!room) room = await storage.getRoom(roomId)
         if (!roomId) roomId = room.roomId
-        if (file && typeof file.type === 'string' && !file.type.includes('image') && !file.type.startsWith('audio')) {
+        if (file && (!file.type || (!file.type.includes('image') && !file.type.startsWith('audio')))) {
             const uiProgress = ui.notifyProgress(
-                'uploadFile-' + file.path,
+                `uploadFile-${++uploadProgressSeq}-${file.path}`,
                 `正在上传文件 ${file.path.split('/').pop().split('\\').pop()}`,
             )
-            //群文件
-            if (roomId > 0) {
-                bot.sendFile(roomId, file.path, undefined, (v) => uiProgress.value(Number(v))).then(async (data) => {
+            ui.message('文件上传中')
+            try {
+                //群文件
+                if (roomId > 0) {
+                    const data = await bot.sendFile(roomId, file.path, undefined, (v) => uiProgress.value(Number(v)))
                     if (data.error) {
                         ui.notifyError({ title: '文件上传失败', message: data.error.message })
-                        ui.closeLoading()
-                        uiProgress.close()
                         return
                     }
                     ui.messageSuccess('文件上传成功')
+                    if (!recentPrivateMessageDeduplicator.claim(data.data.message_id)) {
+                        return
+                    }
                     const message: Message = {
                         _id: data.data.message_id,
                         senderId: bot.uin,
@@ -1551,23 +1770,16 @@ const adapter: OicqAdapter = {
                     lastReceivedMessageInfo.id++
                     ui.addMessage(roomId, message)
                     storage.addMessage(roomId, message)
-                    ui.closeLoading()
-                    uiProgress.close()
-                })
-            } else {
-                const gfs = bot.acquireGfs(-roomId)
-                gfs.upload(file.path, undefined, undefined, (v) => uiProgress.value(Number(v)))
-                    .then(() => {
-                        ui.closeLoading()
-                        uiProgress.close()
-                    })
-                    .catch((e) => {
-                        ui.messageError(e.message + '(' + e.code + ')')
-                        ui.closeLoading()
-                        uiProgress.close()
-                    })
+                } else {
+                    const gfs = bot.acquireGfs(-roomId)
+                    await gfs.upload(file.path, undefined, undefined, (v) => uiProgress.value(Number(v)))
+                }
+            } catch (e) {
+                ui.messageError(e.message + '(' + e.code + ')')
+            } finally {
+                ui.closeLoading()
+                uiProgress.close()
             }
-            ui.message('文件上传中')
             return
         }
 
@@ -1593,7 +1805,7 @@ const adapter: OicqAdapter = {
                     data: {
                         file: 'base64://' + rawB64,
                         type: sticker ? 'face' : 'image',
-                        url: img.url || img.b64,
+                        ...(img.url ? { url: img.url } : {}),
                     },
                 })
             } else if (img.url) {
@@ -1652,6 +1864,9 @@ const adapter: OicqAdapter = {
                 )
         }
         if (content) {
+            content = convertLegacyIcalinguaAt(content, (index, replacedLength, replacementLength) => {
+                shiftMediaOrdersAfterTextReplacement(media, index, replacedLength, replacementLength)
+            })
             // 转换 @ 标记
             let icalinguaAt = findIcalinguaAtMarkup(content)
             while (icalinguaAt) {
@@ -1895,6 +2110,7 @@ const adapter: OicqAdapter = {
                 sign_api_key: form.signAPIKey,
                 force_algo_T544: form.forceAlgoT544,
                 useNT: form.useNT,
+                forceWt: form.forceWt,
                 apk_info: Number(form.protocol) === -1 ? apkInfo : undefined,
             })
             _sendPrivateMsg = bot.sendPrivateMsg
@@ -1902,6 +2118,7 @@ const adapter: OicqAdapter = {
                 if (typeof message === 'string') message = [{ type: 'text', data: { text: message } }]
                 let data = await _sendPrivateMsg.call(bot, user_id, message, auto_escape)
                 if (user_id === bot.uin || user_id === 3636666661 || data.error) return data
+                if (!recentPrivateMessageDeduplicator.claim(data.data.message_id)) return data
 
                 let custom_room = await storage.getRoom(user_id)
                 if (!custom_room) {
@@ -1911,38 +2128,49 @@ const adapter: OicqAdapter = {
                     custom_room = createRoom(user_id, roomName)
                     await storage.addRoom(custom_room)
                 }
-                const _message: Message = {
-                    _id: '',
-                    senderId: bot.uin,
-                    username: 'You',
-                    content: '',
-                    timestamp: formatDate('hh:mm:ss'),
-                    date: formatDate('yyyy/MM/dd'),
-                    files: [],
-                }
-                const lastMessage = {
-                    content: '',
-                    timestamp: formatDate('hh:mm'),
-                    username: 'You',
-                    userId: bot.uin,
-                }
-                try {
-                    await processMessage(message, _message, lastMessage, user_id)
-                } catch (e) {
-                    errorHandler(e, true)
-                }
-                custom_room.lastMessage = lastMessage
-                _message._id = data.data.message_id
                 const parsed = Buffer.from(data.data.message_id, 'base64')
                 const _time = parsed.readUInt32BE(12)
                 if (_time !== lastReceivedMessageInfo.timestamp) {
                     lastReceivedMessageInfo.timestamp = _time
                     lastReceivedMessageInfo.id = 0
                 }
-                custom_room.utime = _time * 1000 + lastReceivedMessageInfo.id
-                _message.time = _time * 1000 + lastReceivedMessageInfo.id
-                _message.timestamp = formatDate('hh:mm:ss', new Date(_time * 1000))
+                const messageTime = _time * 1000 + lastReceivedMessageInfo.id
                 lastReceivedMessageInfo.id++
+                const messageDate = new Date(_time * 1000)
+
+                const _message: Message = {
+                    _id: data.data.message_id,
+                    senderId: bot.uin,
+                    username: 'You',
+                    content: '',
+                    time: messageTime,
+                    timestamp: formatDate('hh:mm:ss', messageDate),
+                    date: formatDate('yyyy/MM/dd', messageDate),
+                    files: [],
+                }
+                const lastMessage = {
+                    content: '',
+                    timestamp: formatDate('hh:mm', messageDate),
+                    username: 'You',
+                    userId: bot.uin,
+                }
+                try {
+                    await processMessage(message, _message, lastMessage, user_id)
+                    if (_message.content === '[语音下载失败]undefined') {
+                        const regetMsg = await adapter.getMsg(data.data.message_id)
+                        if (!regetMsg.error && regetMsg.data) {
+                            _message.content = ''
+                            _message.files = []
+                            _message.file = null
+                            lastMessage.content = ''
+                            await processMessage(regetMsg.data.message, _message, lastMessage, user_id)
+                        }
+                    }
+                } catch (e) {
+                    errorHandler(e, true)
+                }
+                custom_room.lastMessage = lastMessage
+                custom_room.utime = messageTime
                 ui.updateRoom(custom_room)
                 ui.addMessage(custom_room.roomId, _message)
                 storage.addMessage(user_id, _message)
@@ -1952,6 +2180,7 @@ const adapter: OicqAdapter = {
                 })
                 return data
             }
+            bot['euin'] = md5(md5(String(form.username) + 'icalingua') + 'icalingua++')
             bot.setMaxListeners(233)
             attachLoginHandler()
             if (getConfig().custom) {
@@ -1982,7 +2211,7 @@ const adapter: OicqAdapter = {
     async fetchMessages(roomId: number, options: MessagePageOptions) {
         const initialPage = !options?.before && !options?.after
         if (initialPage) {
-            adapter.clearRoomUnread(roomId).then(updateTrayIcon)
+            void clearLocalRoomUnread(roomId)
             if (roomId < 0) {
                 const gid = -roomId
                 const group = bot.gl.get(gid)
@@ -2003,12 +2232,13 @@ const adapter: OicqAdapter = {
         for (const message of messages) {
             await processMessageRkey(message)
         }
-        if (messages.length && initialPage && typeof messages[messages.length - 1]._id === 'string')
-            adapter.reportRead(<string>messages[messages.length - 1]._id)
+        if (messages.length && initialPage) {
+            void reportLatestMessageRead(roomId, messages).catch((error) => errorHandler(error, true))
+        }
         return messages
     },
-    async fetchImageMessages(roomId: number, offset: number, endTime?: number) {
-        const messages = (await storage.fetchImageMessages(roomId, offset, 30, endTime)) || []
+    async fetchImageMessages(roomId: number, pagination: MessagePagination, endTime?: number) {
+        const messages = (await storage.fetchImageMessages(roomId, pagination, 30, endTime)) || []
         // 替换消息中的 rkey
         for (const message of messages) {
             await processMessageRkey(message)
@@ -2026,8 +2256,14 @@ const adapter: OicqAdapter = {
     resolveUnreadTargetMessageId(roomId: number, unreadCount: number) {
         return storage.resolveUnreadTargetMessageId(roomId, unreadCount)
     },
-    async fetchMessagesBySender(roomId: number, senderId: number, offset: number) {
-        const messages = (await storage.fetchMessagesBySender(roomId, String(senderId), offset, 20)) || []
+    async fetchMessagesBySender(
+        roomId: number,
+        senderId: number,
+        pagination: MessagePagination,
+        snapshotTime?: number,
+    ) {
+        const messages =
+            (await storage.fetchMessagesBySender(roomId, String(senderId), pagination, 20, snapshotTime)) || []
         // 替换消息中的 rkey
         for (const message of messages) {
             await processMessageRkey(message)
@@ -2037,7 +2273,7 @@ const adapter: OicqAdapter = {
     async searchMessages(
         roomId: number,
         keyword: string,
-        offset: number,
+        pagination: MessageSearchPagination,
         senderId?: number,
         startTime?: number,
         endTime?: number,
@@ -2046,7 +2282,7 @@ const adapter: OicqAdapter = {
             (await storage.searchMessages(
                 roomId,
                 keyword,
-                offset,
+                pagination,
                 20,
                 senderId === undefined ? undefined : String(senderId),
                 startTime,
@@ -2074,6 +2310,22 @@ const adapter: OicqAdapter = {
     updateMessage(roomId: number, messageId: string, message: object) {
         return storage.updateMessage(roomId, messageId, message)
     },
+    canSearchEmoticons: () => typeof bot?.searchEmoticons === 'function',
+    async searchEmoticons(keyword: string, cursor: string): Promise<StickerSearchPage> {
+        const response = await bot.searchEmoticons(keyword, {
+            session_info: cursor ? Buffer.from(cursor, 'base64') : undefined,
+        })
+        if (response.status !== 'ok') throw new Error(response.error?.message || '搜索表情失败')
+        const page = response.data
+        return {
+            items: page.items.map(({ image, thumbnail }) => ({ url: image.url, thumbnail: thumbnail.url })),
+            nextCursor: page.has_more ? page.session_info.toString('base64') : '',
+        }
+    },
+    canSetMessageReaction: () => true,
+    setMessageReaction(request: MessageReactionRequest) {
+        return sendGroupReaction(bot, request)
+    },
     async sendGroupPoke(gin: number, uin: number) {
         const res = await bot.sendGroupPoke(gin, uin)
         if (res.error?.code === 1002) ui.messageError('对方已关闭头像双击功能')
@@ -2090,8 +2342,10 @@ const adapter: OicqAdapter = {
             ui.message('操作成功')
         }
     },
-    addRoom(room: Room) {
-        return storage.addRoom(room)
+    async addRoom(room: Room) {
+        const result = await storage.addRoom(room)
+        ui.updateRoom(room)
+        return result
     },
     addChatGroup(chatGroup: ChatGroup) {
         return storage.addChatGroup(chatGroup)
@@ -2168,8 +2422,19 @@ const adapter: OicqAdapter = {
         }
         return meta
     },
-    getUnreadCount: async () => await storage.getUnreadCount(getConfig().priority),
-    getFirstUnreadRoom: async () => await storage.getFirstUnreadRoom(getConfig().priority),
+    getUnreadCount: async () => {
+        const cfg = getConfig()
+        const mode = getEffectiveNotificationMode(cfg.notificationMode, true)
+        if (mode === 'priority') return await storage.getUnreadCount(cfg.priority)
+        return (await adapter.getUnreadRooms()).length
+    },
+    getFirstUnreadRoom: async () => {
+        const cfg = getConfig()
+        const mode = getEffectiveNotificationMode(cfg.notificationMode, true)
+        if (mode === 'priority') return await storage.getFirstUnreadRoom(cfg.priority)
+        const unread = await adapter.getUnreadRooms()
+        return unread.reduce<Room>((latest, room) => (!latest || room.utime > latest.utime ? room : latest), null)
+    },
     getSelectedRoom: async () => await storage.getRoom(ui.getSelectedRoomId()),
     getRoom: (roomId: number) => storage.getRoom(roomId),
     getAccount: () => getConfig().account,
@@ -2187,9 +2452,11 @@ const adapter: OicqAdapter = {
         await adapter.clearRoomUnread(ui.getSelectedRoomId())
     },
     async clearRoomUnread(roomId: number) {
-        ui.clearRoomUnread(roomId)
-        await storage.updateRoom(roomId, { unreadCount: 0, at: false, atMessageId: null })
-        await updateTrayIcon()
+        const room = await storage.getRoom(roomId)
+        await clearLocalRoomUnread(roomId)
+        if (room && (room.unreadCount > 0 || room.at)) {
+            void reportLatestMessageRead(roomId).catch((error) => errorHandler(error, true))
+        }
     },
     async markRoomUnread(roomId: number) {
         const room = await storage.getRoom(roomId)
@@ -2199,7 +2466,6 @@ const adapter: OicqAdapter = {
         room.atMessageId = null
         ui.updateRoom(room)
         await storage.updateRoom(roomId, { unreadCount: room.unreadCount, at: false, atMessageId: null })
-        await updateTrayIcon()
     },
     async markMessageUnread(roomId: number, messageId: string) {
         const room = await storage.getRoom(roomId)
@@ -2211,12 +2477,30 @@ const adapter: OicqAdapter = {
         room.atMessageId = null
         ui.updateRoom(room)
         await storage.updateRoom(roomId, { unreadCount, at: false, atMessageId: null })
-        await updateTrayIcon()
     },
     async setRoomPriority(roomId: number, priority: 1 | 2 | 3 | 4 | 5) {
-        await storage.updateRoom(roomId, { priority })
-        ui.setAllRooms(await storage.getAllRooms())
+        const room = await storage.getRoom(roomId)
+        const notifyMode = priorityToNotifyMode(priority, room?.notifyMode)
+        if (roomId < 0) {
+            groupMsgMaskCache.set(-roomId, notifyMode)
+        }
+        await storage.updateRoom(roomId, { priority, notifyMode })
+        await ui.loadAllRooms(() => storage.getAllRooms())
     },
+    canUseNotifyMode: () => true,
+    canSyncNotificationSettings: () => true,
+    async setRoomNotifyMode(roomId: number, notifyMode: RoomNotifyMode) {
+        const isGroup = roomId < 0
+        const normalized = normalizeRoomNotifyMode(notifyMode, isGroup)
+        if (normalized === undefined) return
+        if (isGroup) {
+            groupMsgMaskCache.set(-roomId, normalized)
+        }
+        const priority = notifyModeToPriority(normalized, isGroup)
+        await storage.updateRoom(roomId, { notifyMode: normalized, priority })
+        await ui.loadAllRooms(() => storage.getAllRooms())
+    },
+    syncNotificationSettings: syncQQNotificationSettings,
     async setRoomAutoDownload(roomId: number, autoDownload: boolean) {
         await storage.updateRoom(roomId, { autoDownload })
     },
@@ -2225,7 +2509,7 @@ const adapter: OicqAdapter = {
     },
     async pinRoom(roomId: number, pin: boolean) {
         await storage.updateRoom(roomId, { index: pin ? 1 : 0 })
-        ui.setAllRooms(await storage.getAllRooms())
+        await ui.loadAllRooms(() => storage.getAllRooms())
     },
     async ignoreChat(data: IgnoreChatInfo) {
         await storage.addIgnoredChat(data)
@@ -2233,7 +2517,7 @@ const adapter: OicqAdapter = {
     },
     async removeChat(roomId: number) {
         await storage.removeRoom(roomId)
-        ui.setAllRooms(await storage.getAllRooms())
+        await ui.loadAllRooms(() => storage.getAllRooms())
         ui.chroom(0)
     },
     async removeChatGroup(name: string) {
@@ -2256,6 +2540,66 @@ const adapter: OicqAdapter = {
     async hideMessage(roomId: number, messageId: string) {
         ui.hideMessage(messageId, roomId)
         await storage.updateMessage(roomId, messageId, { hide: true, reveal: false })
+    },
+    async removeMessages(roomId: number, messageIds: (string | number)[]) {
+        const normalizedIds = Array.from(
+            new Set(
+                (Array.isArray(messageIds) ? messageIds : [])
+                    .filter((id) => id !== undefined && id !== null && String(id) !== '')
+                    .map((id) => String(id)),
+            ),
+        )
+        if (!normalizedIds.length) return { ok: false, error: '未指定要删除的消息' }
+        const [prevLatest] = await storage.fetchMessages(roomId, {}, 1)
+        const removedIds = await storage.removeMessages(roomId, normalizedIds)
+        const broadcastIds = Array.from(new Set([...normalizedIds, ...removedIds]))
+        ui.removeMessages(roomId, broadcastIds)
+
+        const room = await storage.getRoom(roomId)
+        if (room) {
+            const matchesAnyId = (candidateId: unknown) =>
+                candidateId !== undefined &&
+                candidateId !== null &&
+                String(candidateId) !== '' &&
+                broadcastIds.some((id) => messageIdsEquivalent(candidateId, id))
+            const roomPatch: Partial<Room> = {}
+            if (prevLatest && matchesAnyId(prevLatest._id)) {
+                const [nextLatest] = await storage.fetchMessages(roomId, {}, 1)
+                if (!nextLatest) {
+                    roomPatch.lastMessage = { content: '', timestamp: '', username: '' }
+                } else {
+                    let content = typeof nextLatest.content === 'string' ? nextLatest.content : ''
+                    if (nextLatest.deleted) content = '[已撤回的消息]'
+                    else if (!content && nextLatest.files?.length) {
+                        const firstType = String(nextLatest.files[0]?.type || '')
+                        content = firstType.startsWith('image')
+                            ? '[图片]'
+                            : firstType.startsWith('video')
+                              ? '[视频]'
+                              : firstType.startsWith('audio')
+                                ? '[语音]'
+                                : '[文件]'
+                    }
+                    roomPatch.lastMessage = {
+                        content,
+                        timestamp:
+                            nextLatest.timestamp ||
+                            (nextLatest.time ? formatDate('hh:mm', new Date(nextLatest.time)) : ''),
+                        username: nextLatest.username || '',
+                        userId: Number(nextLatest.senderId) || 0,
+                    }
+                }
+            }
+            if (room.atMessageId && matchesAnyId(room.atMessageId)) {
+                roomPatch.at = false
+                roomPatch.atMessageId = null
+            }
+            if (Object.keys(roomPatch).length > 0) {
+                await storage.updateRoom(roomId, roomPatch)
+                ui.updateRoom({ ...room, ...roomPatch })
+            }
+        }
+        return { ok: true, removedIds }
     },
     async revealMessage(roomId: number, messageId: string | number) {
         ui.revealMessage(messageId, roomId)
@@ -2285,6 +2629,7 @@ const adapter: OicqAdapter = {
                 timestamp: message.timestamp,
                 date: message.date,
                 _id: messageId,
+                ...readGroupReactions(data),
                 time: message.time,
                 role: message.role,
                 title: message.title,
@@ -2366,6 +2711,7 @@ const adapter: OicqAdapter = {
                         timestamp: formatDate('hh:mm:ss', new Date(data.time * 1000)),
                         date: formatDate('yyyy/MM/dd', new Date(data.time * 1000)),
                         _id: data.message_id,
+                        ...readGroupReactions(data),
                         time: data.time * 1000,
                         role: (data.sender as MemberBaseInfo).role,
                         title:
@@ -2462,7 +2808,8 @@ const adapter: OicqAdapter = {
             }
         }
 
-        //刷新未读数量
+        let unreadUpdated = false
+        // 刷新未读数量
         if (!isAutoFetching && roomId < 0) {
             try {
                 const body = pb.encode({
@@ -2479,15 +2826,20 @@ const adapter: OicqAdapter = {
                 const o = pb.decode(blob)[4][1][3]
                 const unread = parseInt(o[22]) - parseInt(o[53])
                 await storage.updateRoom(roomId, { unreadCount: unread })
+                unreadUpdated = true
             } catch (e) {
                 errorHandler(e, true)
             }
         }
 
         // 更新最近消息
-        if (!messages.length) return
+        if (!messages.length && !unreadUpdated) return
         room = await storage.getRoom(roomId)
-        if (room.utime >= lastMessageTime) return
+        if (!room) return
+        if (!messages.length || room.utime >= lastMessageTime) {
+            if (unreadUpdated) ui.updateRoom(room)
+            return
+        }
         room.lastMessage = lastMessage
         room.utime = lastMessageTime
         ui.updateRoom(room)
@@ -2688,6 +3040,46 @@ const adapter: OicqAdapter = {
         const ret = await bot.preloadImages(urls)
         if (ret.error) return false
         else return true
+    },
+
+    canUseFlashTransfer: () => true,
+    flashTransferRequest(
+        request: FlashTransferRequest,
+        progress?: (value: number) => void,
+    ): Promise<FlashTransferResponse> {
+        return runFlashTransferRequest(bot as unknown as FlashTransferProtocolClient, request, progress)
+    },
+
+    /** 透传收藏管理动作，并将协议错误转换为可跨 IPC / Bridge 传输的结果。 */
+    async favoritesRequest(request: FavoriteRequest): Promise<FavoriteResponse> {
+        const client = bot as unknown as FavoriteProtocolClient
+        const operations = {
+            list: ['getFavoriteList', [request?.options || {}]],
+            get: ['getFavorite', [request?.cid]],
+            add: ['addFavorite', [request?.favorite]],
+            edit: ['editFavorite', [request?.cid, request?.changes]],
+            delete: ['deleteFavorite', [request?.cid]],
+            groups: ['getFavoriteGroups', []],
+            addGroup: ['addFavoriteGroup', [request?.name]],
+            editGroup: ['editFavoriteGroup', [request?.groupId, request?.name]],
+            deleteGroup: ['deleteFavoriteGroup', [request?.groupId]],
+            move: ['setFavoriteGroup', [request?.cid, request?.groupId]],
+            space: ['getFavoriteSpace', []],
+            fileUrl: ['getFavoriteFileUrl', [request?.cid, request?.fid]],
+        } as const
+        if (!request || !Object.prototype.hasOwnProperty.call(operations, request.action))
+            return { ok: false, error: '无效的收藏操作' }
+        const [method, args] = operations[request.action]
+        if (!client || typeof client[method] !== 'function')
+            return { ok: false, error: '当前协议库不支持收藏管理，请更新 oicq 后重新登录' }
+        try {
+            const result = await client[method].apply(client, args)
+            if (result.retcode !== 0)
+                return { ok: false, error: result.error?.message || '收藏操作失败', code: result.error?.code }
+            return { ok: true, data: result.data }
+        } catch (error) {
+            return { ok: false, error: error instanceof Error ? error.message : '收藏操作失败' }
+        }
     },
 
     async getLoginDevices() {

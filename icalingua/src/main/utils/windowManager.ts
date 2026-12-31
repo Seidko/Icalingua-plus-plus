@@ -1,24 +1,41 @@
-import { BrowserWindow, globalShortcut, nativeTheme, shell, screen, ipcMain, Menu, MenuItem } from 'electron'
+import { isFlashTransferLink, flashTransferInput } from '../../utils/flashTransferLink'
+import {
+    BrowserWindow,
+    globalShortcut,
+    nativeTheme,
+    powerMonitor,
+    shell,
+    screen,
+    ipcMain,
+    Menu,
+    MenuItem,
+} from 'electron'
 import { clearCurrentRoomUnread, getCookies, sendButtonCallback, sendOnlineData } from '../ipc/botAndStorage'
 import { getConfig, saveConfigFile, MAIN_WINDOW_MIN_SIZE } from './configManager'
 import getWinUrl from '../../utils/getWinUrl'
 import { updateTrayIcon, updateTrayMenu } from './trayManager'
 import path from 'path'
 import ui from './ui'
+import { closeVideoWindows } from './videoWindows'
 import argv from './argv'
 import { newIcalinguaWindow } from '../../utils/IcalinguaWindow'
 import getStaticPath from '../../utils/getStaticPath'
+import { FAVORITE_IMAGE_LINK, readFavoriteImageLink, safeFavoriteUrl } from '../../utils/favoriteImageLink'
 import md5 from 'md5'
 import crypto from 'crypto'
 import atCache from './atCache'
 import * as themes from './themes'
+import { createWindowActivityTracker } from './windowActivity'
 import DatabaseUpgradeProgress from '@icalingua/types/DatabaseUpgradeProgress'
 import { initScheduledTasks } from './scheduledTasks'
 
 let loginWindow: BrowserWindow
 let mainWindow: BrowserWindow
 let requestWindow: BrowserWindow
+let favoritesWindow: BrowserWindow
 let deviceManagerWindow: BrowserWindow
+let flashTransferWindow: BrowserWindow
+const flashTransferDetailWindows = new Map<string, BrowserWindow>()
 let unlockWindow: BrowserWindow
 let setLockPasswordWindow: BrowserWindow
 let settingsWindow: BrowserWindow
@@ -28,6 +45,58 @@ let scheduledTasksWindow: BrowserWindow
 let isLocked: boolean = false
 let unlockCallback: Function
 let titleBarUpdatePromise: Promise<void> | null = null
+let powerMonitorListenersRegistered = false
+
+const windowActivityTracker = createWindowActivityTracker({
+    isAppLocked: () => isLocked,
+    getCursorPoint: () => {
+        try {
+            return screen.getCursorScreenPoint()
+        } catch {
+            return null
+        }
+    },
+})
+
+const ensurePowerMonitorListeners = () => {
+    if (powerMonitorListenersRegistered) return
+    powerMonitorListenersRegistered = true
+    powerMonitor.on('lock-screen', () => windowActivityTracker.markAllIdle())
+    powerMonitor.on('suspend', () => windowActivityTracker.markAllIdle())
+}
+
+const attachWindowActivityTracking = (win: BrowserWindow, onActive: () => void) => {
+    ensurePowerMonitorListeners()
+    windowActivityTracker.registerWindow(win, { onResumeFromIdle: onActive })
+    win.on('focus', () => {
+        windowActivityTracker.onWindowFocus(win)
+        if (!isLocked) onActive()
+    })
+    win.on('blur', () => windowActivityTracker.onWindowInactive(win))
+    win.on('hide', () => windowActivityTracker.onWindowInactive(win))
+    win.on('minimize', () => windowActivityTracker.onWindowInactive(win))
+    win.on('closed', () => windowActivityTracker.unregisterWindow(win))
+    win.webContents.on('input-event', (_, inputEvent) => {
+        windowActivityTracker.recordInputEvent(win, inputEvent as { type?: string; x?: number; y?: number })
+    })
+}
+
+export const isMainWindowActivelyFocused = (): boolean => windowActivityTracker.isWindowActivelyFocused(mainWindow)
+
+export const isRoomActivelyFocused = (roomId: number): boolean => {
+    if (!roomId) return false
+    if (roomId === ui.getSelectedRoomId() && windowActivityTracker.isWindowActivelyFocused(mainWindow)) return true
+    const chatWin = getChatWindow(roomId)
+    return !!chatWin && windowActivityTracker.isWindowActivelyFocused(chatWin)
+}
+
+export const recordWindowActivityByWebContents = (
+    webContents: Electron.WebContents,
+    options?: { triggerResume?: boolean },
+): void => {
+    const win = BrowserWindow.fromWebContents(webContents)
+    if (win) windowActivityTracker.recordActivity(win, options)
+}
 type DatabaseUpgradeProgressSource = 'local' | 'bridge'
 
 const emptyDatabaseUpgradeProgress = (): DatabaseUpgradeProgress => ({
@@ -88,16 +157,187 @@ export const loadMainWindow = (show = !argv.hide) => {
         }
     })
 
-    setTimeout(
-        () =>
-            mainWindow.on('focus', async () => {
-                clearCurrentRoomUnread()
-                await updateTrayIcon()
-            }),
-        5000,
-    )
+    attachWindowActivityTracking(mainWindow, () => {
+        void clearCurrentRoomUnread()
+        void updateTrayIcon()
+    })
 
-    mainWindow.webContents.setWindowOpenHandler((details) => {
+    registerWindowOpenHandler(mainWindow)
+
+    mainWindow.webContents.on('did-finish-load', () => {
+        mainWindow.webContents.setZoomFactor(getConfig().zoomFactor / 100)
+        sendOnlineData()
+    })
+
+    return mainWindow.loadURL(getWinUrl() + '#/main')
+}
+
+/** 重建主窗口以应用只能在 BrowserWindow 创建时设置的标题栏样式。 */
+export const setMainWindowTitleBarHidden = (hidden: boolean) => {
+    const apply = async () => {
+        if (getConfig().hideTitleBar === hidden) return
+
+        const previousWindow = mainWindow
+        getConfig().hideTitleBar = hidden
+
+        if (!previousWindow || previousWindow.isDestroyed()) {
+            saveConfigFile()
+            await recreateChatWindowsTitleBar()
+            return
+        }
+
+        const normalBounds = previousWindow.getNormalBounds()
+        const wasMaximized = previousWindow.isMaximized()
+        const wasFullScreen = previousWindow.isFullScreen()
+        const wasVisible = previousWindow.isVisible()
+        const wasFocused = previousWindow.isFocused()
+        const selectedRoomId = ui.getSelectedRoomId()
+
+        getConfig().winSize = {
+            width: normalBounds.width,
+            height: normalBounds.height,
+            max: wasMaximized,
+        }
+        saveConfigFile()
+
+        try {
+            await loadMainWindow(false)
+            const nextWindow = mainWindow
+            nextWindow.setBounds(normalBounds)
+            if (wasMaximized) nextWindow.maximize()
+            if (wasFullScreen) nextWindow.setFullScreen(true)
+
+            previousWindow.destroy()
+
+            if (wasVisible && !isAppLocked()) {
+                nextWindow.show()
+                if (wasFocused) nextWindow.focus()
+            }
+            if (selectedRoomId) setTimeout(() => ui.chroom(selectedRoomId), 0)
+
+            await recreateChatWindowsTitleBar()
+            updateTrayIcon()
+            updateTrayMenu()
+        } catch (error) {
+            if (mainWindow && mainWindow !== previousWindow && !mainWindow.isDestroyed()) mainWindow.destroy()
+            mainWindow = previousWindow
+            getConfig().hideTitleBar = !hidden
+            saveConfigFile()
+            throw error
+        }
+    }
+
+    const next = titleBarUpdatePromise ? titleBarUpdatePromise.catch(() => undefined).then(apply) : apply()
+    titleBarUpdatePromise = next
+    return next.finally(() => {
+        if (titleBarUpdatePromise === next) titleBarUpdatePromise = null
+    })
+}
+export const showMainWindow = () => {
+    if (mainWindow && !argv.hide) {
+        mainWindow.show()
+        mainWindow.focus()
+    }
+}
+export const refreshMainWindowColor = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    const color =
+        getConfig().theme === 'auto'
+            ? nativeTheme.shouldUseDarkColors
+                ? '#131415'
+                : '#FFFFFF'
+            : getConfig().theme === 'dark'
+              ? '#131415'
+              : '#FFFFFF'
+    if (mainWindow.getBackgroundColor() === color) return
+    mainWindow.setBackgroundColor(color)
+    updateTrayIcon()
+}
+export const showLoginWindow = (isConfiguringBridge = false, disableIdLogin = false) => {
+    if (loginWindow) {
+        loginWindow.show()
+        loginWindow.focus()
+    } else {
+        loginWindow = newIcalinguaWindow(
+            {
+                height: 720,
+                width: 550,
+                maximizable: false,
+                webPreferences: {
+                    webSecurity: false,
+                    nodeIntegration: true,
+                    contextIsolation: false,
+                },
+            },
+            { stableTitle: 'Icalingua++ Login' },
+        )
+
+        loginWindow.on('closed', () => {
+            loginWindow = null
+        })
+
+        return loginWindow.loadURL(
+            getWinUrl() + `#/login?bridge=${isConfiguringBridge}&disableIdLogin=${disableIdLogin}`,
+        )
+    }
+}
+export const showRequestWindow = () => {
+    if (requestWindow && !requestWindow.isDestroyed()) {
+        requestWindow.show()
+        requestWindow.focus()
+    } else {
+        requestWindow = newIcalinguaWindow(
+            {
+                width: 750,
+                height: 600,
+                webPreferences: {
+                    nodeIntegration: true,
+                    webSecurity: false,
+                    contextIsolation: false,
+                },
+                autoHideMenuBar: true,
+            },
+            { stableTitle: 'Icalingua++ FriendRequest' },
+        )
+
+        requestWindow.loadURL(getWinUrl() + '#/friendRequest')
+    }
+}
+export const sendToLoginWindow = (channel: string, payload?: any) => {
+    if (loginWindow) loginWindow.webContents.send(channel, payload)
+    else showLoginWindow().then(() => loginWindow.webContents.send(channel, payload))
+}
+export const sendDatabaseUpgradeProgress = (
+    progress: DatabaseUpgradeProgress,
+    source: DatabaseUpgradeProgressSource = 'local',
+) => {
+    databaseUpgradeProgressBySource[source] = {
+        progress: { ...progress },
+        sequence: ++databaseUpgradeProgressSequence,
+    }
+    const activeProgress = Object.values(databaseUpgradeProgressBySource)
+        .filter(({ progress: value }) => value.active)
+        .sort((a, b) => b.sequence - a.sequence)[0]
+    databaseUpgradeProgress = activeProgress ? { ...activeProgress.progress } : emptyDatabaseUpgradeProgress()
+    if (loginWindow && !loginWindow.isDestroyed())
+        loginWindow.webContents.send('dbUpgradeProgress', databaseUpgradeProgress)
+    if (mainWindow && !mainWindow.isDestroyed())
+        mainWindow.webContents.send('dbUpgradeProgress', databaseUpgradeProgress)
+    if (settingsWindow && !settingsWindow.isDestroyed())
+        settingsWindow.webContents.send('dbUpgradeProgress', databaseUpgradeProgress)
+}
+export const getDatabaseUpgradeProgress = (): DatabaseUpgradeProgress => ({ ...databaseUpgradeProgress })
+export const sendToWindow = (targetWindow: BrowserWindow | undefined, channel: string, ...payload: any[]) => {
+    if (targetWindow && !targetWindow.isDestroyed()) targetWindow.webContents.send(channel, ...payload)
+}
+
+/** 为主窗口和独立窗口注册统一的链接处理器。 */
+function registerWindowOpenHandler(targetWindow: BrowserWindow) {
+    targetWindow.webContents.setWindowOpenHandler((details) => {
+        if (isFlashTransferLink(details.url)) {
+            showFlashTransferDetailWindow(details.url)
+            return { action: 'deny' }
+        }
         const url1 = new URL(details.url)
         const action = (url1.hostname + url1.pathname).replace(/^\/\//, '')
         if (url1.hostname == 'qun.qq.com') {
@@ -181,7 +421,7 @@ export const loadMainWindow = (show = !argv.hide) => {
                         text: name,
                         id: qq === '1' ? 'all' : Number(qq),
                     })
-                    ui.addMessageText(name + ' ')
+                    sendToWindow(targetWindow, 'addMessageText', name + ' ')
                 }
             } else if (action === 'button/callback') {
                 const groupId = Number(url1.searchParams.get('group_id'))
@@ -200,30 +440,36 @@ export const loadMainWindow = (show = !argv.hide) => {
                     id === null ||
                     data === null
                 ) {
-                    ui.messageError('按钮参数无效')
+                    sendToWindow(targetWindow, 'messageError', '按钮参数无效')
                 } else {
                     sendButtonCallback(groupId, msgSeq, appid, id, data)
                 }
             } else {
-                ui.messageError(PROTOCOL_UNSUPPORT)
+                sendToWindow(targetWindow, 'messageError', PROTOCOL_UNSUPPORT)
             }
         } else if (url1.protocol === 'mqqapi:') {
             if (action === 'aio/inlinecmd') {
                 const command = url1.searchParams.get('command')
-                if (command) ui.setMessageText(command)
+                if (command) sendToWindow(targetWindow, 'setMessageText', command)
             } else if (action === 'group/invite_join') {
                 showRequestWindow()
             } else {
-                ui.messageError(PROTOCOL_UNSUPPORT)
+                sendToWindow(targetWindow, 'messageError', PROTOCOL_UNSUPPORT)
             }
         } else if (url1.protocol === 'qqapi:') {
             if (action === 'card/show_pslcard') {
                 const qq = url1.searchParams.get('uin')
                 if (qq) {
-                    ui.chroom(Number(qq))
+                    if (targetWindow === mainWindow) {
+                        ui.chroom(Number(qq))
+                    } else {
+                        // 在新的独立窗口中打开 QQ 号对应的群聊
+                        const roomId = Number(qq)
+                        openChatWindow(roomId, String(roomId))
+                    }
                 }
             } else {
-                ui.messageError(PROTOCOL_UNSUPPORT)
+                sendToWindow(targetWindow, 'messageError', PROTOCOL_UNSUPPORT)
             }
         } else {
             shell.openExternal(details.url)
@@ -232,167 +478,8 @@ export const loadMainWindow = (show = !argv.hide) => {
             action: 'deny',
         }
     })
-
-    mainWindow.webContents.on('did-finish-load', () => {
-        mainWindow.webContents.setZoomFactor(getConfig().zoomFactor / 100)
-        sendOnlineData()
-    })
-
-    return mainWindow.loadURL(getWinUrl() + '#/main')
 }
 
-/** 重建主窗口以应用只能在 BrowserWindow 创建时设置的标题栏样式。 */
-export const setMainWindowTitleBarHidden = (hidden: boolean) => {
-    const apply = async () => {
-        if (getConfig().hideTitleBar === hidden) return
-
-        const previousWindow = mainWindow
-        getConfig().hideTitleBar = hidden
-
-        if (!previousWindow || previousWindow.isDestroyed()) {
-            saveConfigFile()
-            await recreateChatWindowsTitleBar()
-            return
-        }
-
-        const normalBounds = previousWindow.getNormalBounds()
-        const wasMaximized = previousWindow.isMaximized()
-        const wasFullScreen = previousWindow.isFullScreen()
-        const wasVisible = previousWindow.isVisible()
-        const wasFocused = previousWindow.isFocused()
-        const selectedRoomId = ui.getSelectedRoomId()
-
-        getConfig().winSize = {
-            width: normalBounds.width,
-            height: normalBounds.height,
-            max: wasMaximized,
-        }
-        saveConfigFile()
-
-        try {
-            await loadMainWindow(false)
-            const nextWindow = mainWindow
-            nextWindow.setBounds(normalBounds)
-            if (wasMaximized) nextWindow.maximize()
-            if (wasFullScreen) nextWindow.setFullScreen(true)
-
-            previousWindow.destroy()
-
-            if (wasVisible && !isAppLocked()) {
-                nextWindow.show()
-                if (wasFocused) nextWindow.focus()
-            }
-            if (selectedRoomId) setTimeout(() => ui.chroom(selectedRoomId), 0)
-
-            await recreateChatWindowsTitleBar()
-            updateTrayIcon()
-            updateTrayMenu()
-        } catch (error) {
-            if (mainWindow && mainWindow !== previousWindow && !mainWindow.isDestroyed()) mainWindow.destroy()
-            mainWindow = previousWindow
-            getConfig().hideTitleBar = !hidden
-            saveConfigFile()
-            throw error
-        }
-    }
-
-    const next = titleBarUpdatePromise ? titleBarUpdatePromise.catch(() => undefined).then(apply) : apply()
-    titleBarUpdatePromise = next
-    return next.finally(() => {
-        if (titleBarUpdatePromise === next) titleBarUpdatePromise = null
-    })
-}
-export const showMainWindow = () => {
-    if (mainWindow && !argv.hide) {
-        mainWindow.show()
-        mainWindow.focus()
-    }
-}
-export const refreshMainWindowColor = () => {
-    const color =
-        getConfig().theme === 'auto'
-            ? nativeTheme.shouldUseDarkColors
-                ? '#131415'
-                : '#FFFFFF'
-            : getConfig().theme === 'dark'
-              ? '#131415'
-              : '#FFFFFF'
-    if (mainWindow.getBackgroundColor() === color) return
-    mainWindow.setBackgroundColor(color)
-    updateTrayIcon()
-}
-export const showLoginWindow = (isConfiguringBridge = false, disableIdLogin = false) => {
-    if (loginWindow) {
-        loginWindow.show()
-        loginWindow.focus()
-    } else {
-        loginWindow = newIcalinguaWindow(
-            {
-                height: 720,
-                width: 550,
-                maximizable: false,
-                webPreferences: {
-                    webSecurity: false,
-                    nodeIntegration: true,
-                    contextIsolation: false,
-                },
-            },
-            { stableTitle: 'Icalingua++ Login' },
-        )
-
-        loginWindow.on('closed', () => {
-            loginWindow = null
-        })
-
-        return loginWindow.loadURL(
-            getWinUrl() + `#/login?bridge=${isConfiguringBridge}&disableIdLogin=${disableIdLogin}`,
-        )
-    }
-}
-export const showRequestWindow = () => {
-    if (requestWindow && !requestWindow.isDestroyed()) {
-        requestWindow.show()
-        requestWindow.focus()
-    } else {
-        requestWindow = newIcalinguaWindow(
-            {
-                width: 750,
-                height: 600,
-                webPreferences: {
-                    nodeIntegration: true,
-                    webSecurity: false,
-                    contextIsolation: false,
-                },
-                autoHideMenuBar: true,
-            },
-            { stableTitle: 'Icalingua++ FriendRequest' },
-        )
-
-        requestWindow.loadURL(getWinUrl() + '#/friendRequest')
-    }
-}
-export const sendToLoginWindow = (channel: string, payload?: any) => {
-    if (loginWindow) loginWindow.webContents.send(channel, payload)
-    else showLoginWindow().then(() => loginWindow.webContents.send(channel, payload))
-}
-export const sendDatabaseUpgradeProgress = (
-    progress: DatabaseUpgradeProgress,
-    source: DatabaseUpgradeProgressSource = 'local',
-) => {
-    databaseUpgradeProgressBySource[source] = {
-        progress: { ...progress },
-        sequence: ++databaseUpgradeProgressSequence,
-    }
-    const activeProgress = Object.values(databaseUpgradeProgressBySource)
-        .filter(({ progress: value }) => value.active)
-        .sort((a, b) => b.sequence - a.sequence)[0]
-    databaseUpgradeProgress = activeProgress ? { ...activeProgress.progress } : emptyDatabaseUpgradeProgress()
-    if (loginWindow && !loginWindow.isDestroyed())
-        loginWindow.webContents.send('dbUpgradeProgress', databaseUpgradeProgress)
-    if (mainWindow && !mainWindow.isDestroyed())
-        mainWindow.webContents.send('dbUpgradeProgress', databaseUpgradeProgress)
-}
-export const getDatabaseUpgradeProgress = (): DatabaseUpgradeProgress => ({ ...databaseUpgradeProgress })
 export const sendToMainWindow = (channel: string, payload?: any) => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload)
 }
@@ -554,7 +641,14 @@ export const lockMainWindow = () => {
         showSetLockPasswordWindow()
     } else {
         mainWindow.hide()
+        if (favoritesWindow && !favoritesWindow.isDestroyed()) favoritesWindow.hide()
+        if (flashTransferWindow && !flashTransferWindow.isDestroyed()) flashTransferWindow.hide()
+        flashTransferDetailWindows.forEach((win) => {
+            if (!win.isDestroyed()) win.hide()
+        })
         isLocked = true
+        windowActivityTracker.markAllIdle()
+        closeVideoWindows()
         updateTrayMenu()
     }
 }
@@ -624,12 +718,21 @@ export const tryToShowAllWindows = () => {
             bringWindowToFront(loginWindow)
         } else if (requestWindow && !requestWindow.isDestroyed()) {
             bringWindowToFront(requestWindow)
+        } else if (favoritesWindow && !favoritesWindow.isDestroyed()) {
+            bringWindowToFront(favoritesWindow)
         } else if (deviceManagerWindow && !deviceManagerWindow.isDestroyed()) {
             bringWindowToFront(deviceManagerWindow)
         }
     })
 }
 export const destroyWindow = () => {
+    closeVideoWindows()
+    if (flashTransferWindow && !flashTransferWindow.isDestroyed()) flashTransferWindow.destroy()
+    flashTransferDetailWindows.forEach((win) => {
+        if (!win.isDestroyed()) win.destroy()
+    })
+    flashTransferDetailWindows.clear()
+    if (favoritesWindow && !favoritesWindow.isDestroyed()) favoritesWindow.destroy()
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.destroy()
     if (loginWindow && !loginWindow.isDestroyed()) loginWindow.destroy()
     if (requestWindow && !requestWindow.isDestroyed()) requestWindow.destroy()
@@ -678,6 +781,57 @@ ipcMain.on('unlock', (_, password: string) => {
         unlockWindow.webContents.send('unlock-fail')
     }
 })
+
+/** 打开独立收藏管理窗口；重复打开时聚焦已有窗口。 */
+export const showFavoritesWindow = () => {
+    judgeLocked(() => {
+        if (favoritesWindow && !favoritesWindow.isDestroyed()) {
+            if (favoritesWindow.isMinimized()) favoritesWindow.restore()
+            favoritesWindow.show()
+            favoritesWindow.focus()
+            return
+        }
+        const workArea = screen.getPrimaryDisplay().workAreaSize
+        favoritesWindow = newIcalinguaWindow(
+            {
+                width: Math.min(1280, workArea.width),
+                height: Math.min(820, workArea.height),
+                minWidth: 860,
+                minHeight: 580,
+                backgroundColor: themes.getThemeBackgroundColor(),
+                autoHideMenuBar: true,
+                webPreferences: { nodeIntegration: true, contextIsolation: false },
+            },
+            { stableTitle: 'Icalingua++ Favorites' },
+        )
+        const win = favoritesWindow
+        win.on('closed', () => {
+            if (favoritesWindow === win) favoritesWindow = null
+        })
+        win.webContents.on('did-finish-load', () => {
+            if (win.isDestroyed()) return
+            win.webContents.setZoomFactor(getConfig().zoomFactor / 100)
+            const themeData = themes.getThemeData()
+            if (Object.keys(themeData || {}).length) win.webContents.send('theme:sync-theme-data', themeData)
+        })
+        win.webContents.setWindowOpenHandler(({ url }) => {
+            if (url.startsWith(FAVORITE_IMAGE_LINK)) {
+                const image = readFavoriteImageLink(url)
+                if (image) win.webContents.send('OpenFavoriteImage', image)
+            } else {
+                const link = safeFavoriteUrl(url)
+                if (link) shell.openExternal(link)
+            }
+            return { action: 'deny' }
+        })
+        win.webContents.on('will-navigate', (event) => event.preventDefault())
+        win.loadURL(getWinUrl() + '#/favorites')
+    })
+}
+
+export const sendToFavoritesWindow = (channel: string, payload?: unknown) => {
+    if (favoritesWindow && !favoritesWindow.isDestroyed()) favoritesWindow.webContents.send(channel, payload)
+}
 
 export const showDeviceManagerWindow = () => {
     if (deviceManagerWindow && !deviceManagerWindow.isDestroyed()) {
@@ -812,9 +966,9 @@ export const openChatWindow = async (roomId: number, roomName: string, gotoMessa
         if (chatWindows.get(roomId) === win) chatWindows.delete(roomId)
     })
 
-    // 窗口聚焦时清除未读
-    win.on('focus', () => {
-        win.webContents.send('clearUnread')
+    // 窗口聚焦或空闲恢复时清除未读
+    attachWindowActivityTracking(win, () => {
+        if (!win.isDestroyed()) win.webContents.send('clearUnread')
     })
 
     win.webContents.on('did-finish-load', () => {
@@ -828,13 +982,10 @@ export const openChatWindow = async (roomId: number, roomName: string, gotoMessa
         }
     })
 
-    await win.loadURL(getWinUrl() + '#/chatWindow/' + roomId)
-
     // 处理窗口内链接打开
-    win.webContents.setWindowOpenHandler((details) => {
-        shell.openExternal(details.url)
-        return { action: 'deny' }
-    })
+    registerWindowOpenHandler(win)
+
+    await win.loadURL(getWinUrl() + '#/chatWindow/' + roomId)
 }
 
 /** Recreate detached chat windows to apply BrowserWindow title bar options. */
@@ -882,4 +1033,64 @@ export const closeChatWindow = (roomId: number) => {
     if (win && !win.isDestroyed()) {
         win.close()
     }
+}
+
+function createFlashTransferWindow(route: string, detail: boolean) {
+    const area = screen.getPrimaryDisplay().workAreaSize
+    const win = newIcalinguaWindow(
+        {
+            width: Math.min(detail ? 1160 : 1320, area.width),
+            height: Math.min(850, area.height),
+            minWidth: detail ? 680 : 760,
+            minHeight: 540,
+            backgroundColor: themes.getThemeBackgroundColor(),
+            autoHideMenuBar: true,
+            webPreferences: { nodeIntegration: true, contextIsolation: false },
+        },
+        { stableTitle: detail ? 'Icalingua++ 闪传详情' : 'Icalingua++ QQ 闪传' },
+    )
+    registerWindowOpenHandler(win)
+    win.webContents.on('will-navigate', (event) => event.preventDefault())
+    win.webContents.on('did-finish-load', () => {
+        if (win.isDestroyed()) return
+        win.webContents.setZoomFactor(getConfig().zoomFactor / 100)
+        const data = themes.getThemeData()
+        if (Object.keys(data || {}).length) win.webContents.send('theme:sync-theme-data', data)
+    })
+    win.loadURL(getWinUrl() + route)
+    return win
+}
+
+export const showFlashTransferWindow = () => {
+    judgeLocked(() => {
+        if (flashTransferWindow && !flashTransferWindow.isDestroyed()) {
+            if (flashTransferWindow.isMinimized()) flashTransferWindow.restore()
+            flashTransferWindow.show()
+            flashTransferWindow.focus()
+            return
+        }
+        const win = createFlashTransferWindow('#/flashTransfer', false)
+        flashTransferWindow = win
+        win.on('closed', () => {
+            if (flashTransferWindow === win) flashTransferWindow = null
+        })
+    })
+}
+
+export const showFlashTransferDetailWindow = (value = '') => {
+    const input = flashTransferInput(value)
+    judgeLocked(() => {
+        const previous = flashTransferDetailWindows.get(input)
+        if (previous && !previous.isDestroyed()) {
+            if (previous.isMinimized()) previous.restore()
+            previous.show()
+            previous.focus()
+            return
+        }
+        const win = createFlashTransferWindow('#/flashTransfer/detail?input=' + encodeURIComponent(input), true)
+        flashTransferDetailWindows.set(input, win)
+        win.on('closed', () => {
+            if (flashTransferDetailWindows.get(input) === win) flashTransferDetailWindows.delete(input)
+        })
+    })
 }

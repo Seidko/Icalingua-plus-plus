@@ -10,12 +10,18 @@ class FakeDBWorkerClient implements DBWorkerClientLike {
     readonly behaviors = new Map<string, MethodBehavior>()
     isClosed = false
     private kind: DBWorkerTargetKind
+    private eventHandler?: (name: string, payload: unknown) => void
     private readonly blockedRejects = new Set<(error: Error) => void>()
 
     constructor(readonly name: string) {}
 
-    async createTarget(kind: DBWorkerTargetKind, _args: unknown[]): Promise<string> {
+    async createTarget(
+        kind: DBWorkerTargetKind,
+        _args: unknown[],
+        eventHandler?: (name: string, payload: unknown) => void,
+    ): Promise<string> {
         this.kind = kind
+        this.eventHandler = eventHandler
         return `${this.name}-target`
     }
 
@@ -36,6 +42,10 @@ class FakeDBWorkerClient implements DBWorkerClientLike {
 
     block(): Promise<never> {
         return new Promise((_, reject) => this.blockedRejects.add(reject))
+    }
+
+    emitEvent(name: string, payload: unknown): void {
+        this.eventHandler?.(name, payload)
     }
 
     get targetKind(): DBWorkerTargetKind {
@@ -62,7 +72,7 @@ const createHarness = () => {
     const readers = clients.filter((client) => client.name.includes('-read-'))
     assert.ok(writer)
     assert.equal(readers.length, 2)
-    return { provider, writer, readers, errors }
+    return { provider, writer, readers, clients, errors }
 }
 
 const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve))
@@ -123,15 +133,44 @@ test('reads wait for earlier writes and writes stay strictly ordered', async () 
     assert.ok(readers.every((reader) => reader.targetKind === 'sqlReader'))
 })
 
-test('message search forwards sender and time bounds to a read worker', async () => {
+test('legacy At migration shares the writer without blocking later writes', async () => {
+    const { provider, writer, clients, errors } = createHarness()
+    await provider.connect()
+    assert.equal(clients.length, 3)
+    assert.equal(clients.filter((client) => client.targetKind === 'sql').length, 1)
+    const progresses: unknown[] = []
+    provider.onUpgradeProgress = (progress) => progresses.push(progress)
+
+    let migrationStarted = false
+    writer.behaviors.set('migrateLegacyAtMessages', () => {
+        migrationStarted = true
+        return writer.block()
+    })
+    const migrationPromise = provider.migrateLegacyAtMessages()
+    await nextTurn()
+    assert.equal(migrationStarted, true)
+    writer.emitEvent('upgradeProgress', { active: true, step: 1, total: 3, message: '迁移中' })
+    assert.deepEqual(progresses, [{ active: true, step: 1, total: 3, message: '迁移中' }])
+
+    writer.behaviors.set('addRoom', () => ({ roomId: 2 }))
+    assert.deepEqual(await provider.addRoom({ roomId: 2 } as any), { roomId: 2 })
+    assert.deepEqual(writer.calls, ['connect', 'migrateLegacyAtMessages', 'addRoom'])
+
+    await provider.close()
+    await migrationPromise
+    assert.deepEqual(errors, [])
+})
+
+test('message search forwards the cursor, sender, and time bounds to a read worker', async () => {
     const { provider, readers, errors } = createHarness()
     await provider.connect()
+    const cursor = { time: 1500, id: 'message-id', roomId: 123, offset: 40 }
     readers[0].behaviors.set('searchMessages', (args) => {
-        assert.deepEqual(args, [123, 'keyword', 40, 20, '7', 1000, 2000])
+        assert.deepEqual(args, [123, 'keyword', cursor, 20, '7', 1000, 2000])
         return []
     })
 
-    assert.deepEqual(await provider.searchMessages(123, 'keyword', 40, 20, '7', 1000, 2000), [])
+    assert.deepEqual(await provider.searchMessages(123, 'keyword', cursor, 20, '7', 1000, 2000), [])
     assert.deepEqual(readers[0].calls, ['searchMessages'])
     assert.deepEqual(errors, [])
     await provider.close()
@@ -158,6 +197,12 @@ test('foreground database failures reject instead of being converted to empty re
     await assert.rejects(provider.getRoom(1), /read failed/)
     assert.deepEqual(await provider.getRoom(2), { roomId: 2 })
     assert.deepEqual(errors, [connectError, readError])
+
+    writer.behaviors.set('removeMessages', ([roomId, ids]) => {
+        assert.equal(roomId, 2)
+        return ids
+    })
+    assert.deepEqual(await provider.removeMessages(2, ['m1', 'm2']), ['m1', 'm2'])
 
     await provider.close()
 })

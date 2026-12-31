@@ -6,10 +6,9 @@ import path from 'path'
 import type oicqAdapter from '../adapters/oicqAdapter'
 import getImageUrlByMd5 from './getImageUrlByMd5'
 import mime from './mime'
-import silkDecode from './silkDecode'
+import silkDecode, { silkDecodeBuffer } from './silkDecode'
 import formatDate from './formatDate'
 import { ImgPttElemPlus, MessageElemPlus } from '../types/MessageElemPlus'
-import { formatForwardMessageBodyPrefix, getForwardMessagePrompt } from './forwardMessageMeta'
 import sleep from './sleep'
 import { encodeIcalinguaAt } from './icalinguaAt'
 
@@ -59,6 +58,37 @@ const clearDecodingPlaceholderContent = (content: string) => {
     return content.split(AUDIO_DECODING_PLACEHOLDER).join('').replace(/^\n+/, '').replace(/\n+$/, '')
 }
 
+const isDecodingPlaceholderFile = (file?: Message['file'] | null) =>
+    Boolean(file && (file.name === AUDIO_DECODING_FILE || file.url === AUDIO_DECODING_FILE))
+
+const clearFailedDecodingFile = (message: Message, fileIndex: number) => {
+    if (Array.isArray(message.files)) {
+        const targetIndex = isDecodingPlaceholderFile(message.files[fileIndex])
+            ? fileIndex
+            : message.files.findIndex(isDecodingPlaceholderFile)
+        if (targetIndex !== -1) {
+            message.files.splice(targetIndex, 1)
+        }
+    }
+    if (isDecodingPlaceholderFile(message.file)) {
+        // 显式置为 null，确保 Socket.IO renewMessage 能覆盖客户端原有的 decoding 占位
+        message.file = message.files?.length ? message.files[message.files.length - 1] : null
+    }
+}
+
+const waitForPersistedMessage = async (completer: SilkDecodeCompleter, roomId: number, messageId: string | number) => {
+    if (completer.getMessage) {
+        const deadline = Date.now() + 3000
+        while (Date.now() < deadline) {
+            const existing = await completer.getMessage(roomId, String(messageId))
+            if (existing) break
+            await sleep(20)
+        }
+    } else {
+        await sleep(50)
+    }
+}
+
 const shiftMediaOrders = (message: Message, removedLength: number) => {
     for (const file of message.files || []) {
         if (Number.isInteger(file.order)) file.order = Math.max(0, file.order - removedLength)
@@ -69,40 +99,41 @@ const shiftMediaOrders = (message: Message, removedLength: number) => {
  * 后台解码 silk，不阻塞消息入库。
  * 等消息写入 DB 后再 replace + renew，避免与 addMessage 竞态。
  */
-const scheduleAsyncSilkDecode = (roomId: number, message: Message, url: string, fileIndex: number, fid?: string) => {
+const scheduleAsyncSilkDecode = (
+    roomId: number,
+    message: Message,
+    source: string | Buffer,
+    fileIndex: number,
+    fid?: string,
+) => {
     const messageId = message._id
     if (messageId === undefined || messageId === null || messageId === '') return
+
+    const decodeAudio = () => (Buffer.isBuffer(source) ? silkDecodeBuffer(source) : silkDecode(source))
+    const errSuffix = Buffer.isBuffer(source) ? '' : '\n' + source
 
     setImmediate(async () => {
         const completer = silkDecodeCompleter
         if (!completer) {
             try {
-                const fileName = await silkDecode(url)
+                const fileName = await decodeAudio()
                 const file = buildAudioFile(fileName, fid)
                 message.file = file
                 message.files[fileIndex] = file
                 message.content = clearDecodingPlaceholderContent(message.content)
             } catch (e) {
                 console.error(e)
-                message.content = '[语音转换失败]' + getErrorMessage(e) + '\n' + url
+                clearFailedDecodingFile(message, fileIndex)
+                message.content = '[语音转换失败]' + getErrorMessage(e) + errSuffix
             }
             return
         }
 
         try {
-            const fileName = await silkDecode(url)
+            const fileName = await decodeAudio()
             const file = buildAudioFile(fileName, fid)
 
-            if (completer.getMessage) {
-                const deadline = Date.now() + 3000
-                while (Date.now() < deadline) {
-                    const existing = await completer.getMessage(roomId, String(messageId))
-                    if (existing) break
-                    await sleep(20)
-                }
-            } else {
-                await sleep(50)
-            }
+            await waitForPersistedMessage(completer, roomId, messageId)
 
             message.file = file
             if (fileIndex >= 0 && fileIndex < message.files.length) {
@@ -120,8 +151,10 @@ const scheduleAsyncSilkDecode = (roomId: number, message: Message, url: string, 
             })
         } catch (e) {
             console.error(e)
-            message.content = '[语音转换失败]' + getErrorMessage(e) + '\n' + url
             try {
+                await waitForPersistedMessage(completer, roomId, messageId)
+                clearFailedDecodingFile(message, fileIndex)
+                message.content = '[语音转换失败]' + getErrorMessage(e) + errSuffix
                 await completer.replaceMessage(roomId, messageId, message)
                 completer.renewMessage(roomId, String(messageId), {
                     content: message.content,
@@ -168,6 +201,7 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                         }
                         if (!m.data.text && (m.data.qq == 0 || m.data.qq == 'all')) {
                             m.data.text = '@全体成员'
+                            m.data.qq = 'all'
                         } else if (!m.data.text) {
                             const info = await adapter._getGroupMemberInfo(Math.abs(roomId), m.data.qq as any, false)
                             m.data.text = '@' + (info?.card || info?.nickname || String(m.data.qq))
@@ -191,7 +225,13 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                         }
                         if (m.type === 'at') {
                             const atQQ = m.data.qq === 'all' ? 1 : m.data.qq
-                            text = encodeIcalinguaAt(atQQ, text)
+                            // 仅在存在有效目标 QQ 或全体标记时编码为 IcaAt，避免把未知用户写成 qq=0
+                            if (
+                                m.data.qq === 'all' ||
+                                (typeof atQQ === 'number' && Number.isFinite(atQQ) && atQQ > 0)
+                            ) {
+                                text = encodeIcalinguaAt(atQQ, text)
+                            }
                         }
                         message.content += text
                         break
@@ -211,8 +251,12 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                             url = getImageUrlByMd5(md5)
                         }
                         if (typeof m.data.file === 'string' && !url) url = m.data.file
-                        if (url && typeof url === 'string' && url.startsWith('base64://')) {
-                            const base64 = url.slice(9)
+                        if (
+                            url &&
+                            typeof url === 'string' &&
+                            (url.startsWith('base64://') || /^data:[^;]*;base64,/i.test(url))
+                        ) {
+                            const base64 = url.startsWith('base64://') ? url.slice(9) : url.slice(url.indexOf(',') + 1)
                             const md5 = require('crypto')
                                 .createHash('md5')
                                 .update(Buffer.from(base64, 'base64'))
@@ -238,7 +282,7 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                         url = `https://gxh.vip.qq.com/club/item/parcel/item/${m.data.file.slice(
                             0,
                             2,
-                        )}/${m.data.file.slice(0, 32)}/raw${m.data.width || m.data.height || 300}.gif`
+                        )}/${m.data.file.slice(0, 32)}/raw${m.data.width || m.data.height || 300}.${m.data.type || 'gif'}`
                         message.file = {
                             type: 'image/webp',
                             url,
@@ -295,7 +339,10 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                                 // 存储中没有，用 milky 内嵌数据构建
                                 let senderName = milkyReply.senderName
                                 if (!senderName) {
-                                    if (senderId === adapter.getUin()) {
+                                    if (senderId <= 0) {
+                                        // senderId 未知时不以 0 查询群成员，也不回退成 "0"
+                                        senderName = ''
+                                    } else if (senderId === adapter.getUin()) {
                                         senderName = 'You'
                                     } else if (roomId && roomId < 0) {
                                         // 群聊：查群成员名
@@ -324,13 +371,27 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                                 }
                                 if (milkyReply.segments && milkyReply.segments.length > 0) {
                                     const { milkySegmentsToOicq } = require('./milkySegmentConverter')
-                                    await processMessage(milkySegmentsToOicq(milkyReply.segments), replyMsg, {}, roomId)
+                                    const replyOicqSegments = milkySegmentsToOicq(milkyReply.segments)
+                                    if (roomId && roomId > 0) {
+                                        // 私聊回复预览里的文件同样补齐 user_id 前缀，确保下载链接拼装格式一致
+                                        for (const seg of replyOicqSegments) {
+                                            if (
+                                                seg.type === 'file' &&
+                                                seg.data.fid &&
+                                                !seg.data.fid.startsWith(`${roomId}|`)
+                                            ) {
+                                                seg.data.fid = `${roomId}|${seg.data.fid}`
+                                            }
+                                        }
+                                    }
+                                    // 回复预览无需在入库阶段发网请求拉文件下载链接，传 isHistory=true 避免触发异步错误提示
+                                    await processMessage(replyOicqSegments, replyMsg, {}, roomId, true)
                                 }
                             }
 
                             message.replyMessage = {
                                 ...replyMsg,
-                                _id: m.data.id,
+                                _id: replyMsg._id || m.data.id,
                             }
                             if (replyMsg.file) {
                                 message.replyMessage.file = replyMsg.file
@@ -455,15 +516,13 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                             try {
                                 const resId = jsonObj.meta?.detail?.resid
                                 const fileName = jsonObj.meta?.detail?.uniseq
-                                const forwardSummary = getForwardMessagePrompt(jsonObj) || '[Forward multiple messages]'
-                                const forwardPrefix = formatForwardMessageBodyPrefix(jsonObj)
                                 if (resId) {
-                                    lastMessage.content += forwardSummary
-                                    message.content = `${forwardPrefix}[Forward: ${resId}]`
+                                    lastMessage.content += '[Forward multiple messages]'
+                                    message.content = `[Forward: ${resId}]`
                                     break
                                 } else if (fileName) {
-                                    lastMessage.content += forwardSummary
-                                    message.content = `${forwardPrefix}[NestedForward: ${fileName}]`
+                                    lastMessage.content += '[Forward multiple messages]'
+                                    message.content = `[NestedForward: ${fileName}]`
                                     break
                                 }
                             } catch (err) {}
@@ -623,8 +682,18 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                     case 'record': {
                         lastMessage.content = '[Audio]'
                         const recordUrl = m.data.url
-                        const recordFid = typeof m.data.file === 'string' ? m.data.file : undefined
-                        if (!recordUrl) {
+                        const rawFile = m.data.file as unknown
+                        const recordFid = typeof rawFile === 'string' ? rawFile : undefined
+                        const recordBuf = Buffer.isBuffer(rawFile)
+                            ? rawFile
+                            : rawFile instanceof Uint8Array
+                              ? Buffer.from(rawFile)
+                              : rawFile instanceof ArrayBuffer
+                                ? Buffer.from(new Uint8Array(rawFile))
+                                : undefined
+                        const decodeSource: string | Buffer | undefined =
+                            recordUrl || (recordBuf && recordBuf.length > 0 ? recordBuf : undefined)
+                        if (!decodeSource) {
                             message.content += '[无法处理的语音]undefined'
                             break
                         }
@@ -640,15 +709,18 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                         if (canAsyncDecode) {
                             message.file = buildAudioFile(AUDIO_DECODING_FILE, recordFid)
                             message.files.push(message.file)
-                            scheduleAsyncSilkDecode(roomId, message, recordUrl, message.files.length - 1, recordFid)
+                            scheduleAsyncSilkDecode(roomId, message, decodeSource, message.files.length - 1, recordFid)
                         } else {
                             try {
-                                const fileName = await silkDecode(recordUrl)
+                                const fileName = Buffer.isBuffer(decodeSource)
+                                    ? await silkDecodeBuffer(decodeSource)
+                                    : await silkDecode(decodeSource)
                                 message.file = buildAudioFile(fileName, recordFid)
                                 message.files.push(message.file)
                             } catch (e) {
                                 console.error(e)
-                                message.content = '[语音转换失败]' + getErrorMessage(e) + '\n' + recordUrl
+                                const errSuffix = Buffer.isBuffer(decodeSource) ? '' : '\n' + decodeSource
+                                message.content = '[语音转换失败]' + getErrorMessage(e) + errSuffix
                             }
                         }
                         break
@@ -809,6 +881,8 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                                 message.content += `\n[内层消息解析失败: ${e.message}]`
                             }
                         }
+                        break
+                    case 'qfile':
                         break
                     default:
                         console.log('[无法解析的消息]', m)

@@ -1,0 +1,103 @@
+name: Sign Windows executables
+description: Sign a batch of Windows executables, verify every result, and preserve relative paths
+
+inputs:
+  api-token:
+    description: SignPath API token with submitter permissions
+    required: true
+  organization-id:
+    description: SignPath organization ID passed by the calling workflow
+    required: true
+  project-slug:
+    description: SignPath project slug passed by the calling workflow
+    required: true
+  signing-policy-slug:
+    description: Signing policy selected by the calling workflow
+    required: true
+  path:
+    description: Glob for the three executables to sign
+    required: true
+  base-directory:
+    description: Artifact root, matching the upload glob prefix before its first wildcard
+    required: true
+  version:
+    description: Expected FileVersion from electron-builder
+    required: true
+  product-version:
+    description: Expected ProductVersion from electron-builder for this signing stage
+    required: true
+  artifact-name:
+    description: Unique name for the intermediate unsigned artifact
+    required: true
+  artifact-configuration-slug:
+    description: SignPath artifact configuration slug
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Check SignPath configuration
+      shell: pwsh
+      working-directory: ${{ github.workspace }}
+      env:
+        SIGNPATH_API_TOKEN: ${{ inputs.api-token }}
+        SIGNPATH_ORGANIZATION_ID: ${{ inputs.organization-id }}
+        SIGNPATH_PROJECT_SLUG: ${{ inputs.project-slug }}
+        SIGNPATH_SIGNING_POLICY_SLUG: ${{ inputs.signing-policy-slug }}
+        UNSIGNED_PATH: ${{ inputs.path }}
+        EXPECTED_VERSION: ${{ inputs.version }}
+        EXPECTED_PRODUCT_VERSION: ${{ inputs.product-version }}
+      run: |
+        foreach ($name in @('SIGNPATH_API_TOKEN', 'SIGNPATH_ORGANIZATION_ID', 'SIGNPATH_PROJECT_SLUG', 'SIGNPATH_SIGNING_POLICY_SLUG', 'EXPECTED_VERSION', 'EXPECTED_PRODUCT_VERSION')) {
+          if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+            throw "Missing required SignPath configuration: $name"
+          }
+        }
+        $files = @(Get-ChildItem -Path $env:UNSIGNED_PATH -File -ErrorAction Stop)
+        if ($files.Count -ne 3) { throw "Expected three executables, found $($files.Count)" }
+        foreach ($file in $files) {
+          $info = $file.VersionInfo
+          if ($info.ProductName -ne 'Icalingua++' -or $info.CompanyName -ne 'The Icalingua++ Authors' -or
+              $info.FileVersion -ne $env:EXPECTED_VERSION -or $info.ProductVersion -ne $env:EXPECTED_PRODUCT_VERSION) {
+            throw "Unexpected version metadata for $($file.FullName)"
+          }
+        }
+
+    # SignPath consumes the ZIP artifact. Keep v4 here rather than the direct-file uploads used for releases.
+    - name: Upload unsigned executables
+      id: unsigned
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ inputs.path }}
+        if-no-files-found: error
+        retention-days: 1
+        compression-level: 0
+        overwrite: true
+
+    - name: Submit SignPath signing request
+      uses: signpath/github-action-submit-signing-request@v3
+      with:
+        api-token: ${{ inputs.api-token }}
+        organization-id: ${{ inputs.organization-id }}
+        project-slug: ${{ inputs.project-slug }}
+        signing-policy-slug: ${{ inputs.signing-policy-slug }}
+        artifact-configuration-slug: ${{ inputs.artifact-configuration-slug }}
+        github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+        wait-for-completion: true
+        wait-for-completion-timeout-in-seconds: 1800
+        output-artifact-directory: ${{ runner.temp }}/signpath-${{ inputs.artifact-name }}
+        parameters: |
+          version: ${{ toJSON(inputs.version) }}
+          productVersion: ${{ toJSON(inputs.product-version) }}
+
+    - name: Verify and restore signed executables
+      shell: pwsh
+      working-directory: ${{ github.workspace }}
+      env:
+        SIGNPATH_SIGNING_POLICY_SLUG: ${{ inputs.signing-policy-slug }}
+        SIGNPATH_ACTION_PATH: ${{ github.action_path }}
+        UNSIGNED_PATH: ${{ inputs.path }}
+        BASE_DIRECTORY: ${{ inputs.base-directory }}
+        SIGNED_DIRECTORY: ${{ runner.temp }}/signpath-${{ inputs.artifact-name }}
+      run: '& (Join-Path $env:SIGNPATH_ACTION_PATH "restore-signed.ps1")'

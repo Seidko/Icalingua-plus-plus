@@ -3,12 +3,14 @@ import Message from './Message'
 import IgnoreChatInfo from './IgnoreChatInfo'
 import ChatGroup from './ChatGroup'
 import DatabaseUpgradeProgress from './DatabaseUpgradeProgress'
-import MessagePageOptions from './MessagePage'
+import MessagePageOptions, { MessagePagination, MessageSearchPagination } from './MessagePage'
 
 export default interface StorageProvider {
     connect(): Promise<void>
 
     onUpgradeProgress?: (progress: DatabaseUpgradeProgress) => void
+
+    migrateLegacyAtMessages(): Promise<void>
 
     updateRoom(roomId: number, room: Partial<Room>): Promise<any>
 
@@ -22,9 +24,16 @@ export default interface StorageProvider {
 
     replaceMessage(roomId: number, messageId: string | number, message: Message): Promise<any>
 
+    removeMessages(roomId: number, messageIds: (string | number)[]): Promise<string[]>
+
     fetchMessages(roomId: number, options: MessagePageOptions, limit: number): Promise<Message[]>
 
-    fetchImageMessages(roomId: number, skip: number, limit: number, endTime?: number): Promise<Message[]>
+    fetchImageMessages(
+        roomId: number,
+        pagination: MessagePagination,
+        limit: number,
+        endTime?: number,
+    ): Promise<Message[]>
 
     fetchMessagesAround(roomId: number, messageId: string, before: number, after: number): Promise<Message[]>
 
@@ -61,13 +70,19 @@ export default interface StorageProvider {
 
     getAllChatGroups(): Promise<ChatGroup[]>
 
-    fetchMessagesBySender(roomId: number, senderId: string, skip: number, limit: number): Promise<Message[]>
+    fetchMessagesBySender(
+        roomId: number,
+        senderId: string,
+        pagination: MessagePagination,
+        limit: number,
+        snapshotTime?: number,
+    ): Promise<Message[]>
 
     /** Use roomId 0 to search all conversations; global results include their original roomId. */
     searchMessages(
         roomId: number,
         keyword: string,
-        skip: number,
+        pagination: MessageSearchPagination,
         limit: number,
         senderId?: string,
         startTime?: number,

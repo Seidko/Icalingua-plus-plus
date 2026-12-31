@@ -1,59 +1,88 @@
+import { fileURLToPath } from 'url'
+import { FlashTransfer } from 'oicq-icalingua-plus-plus'
+import { buildFlashTransferFiles } from '../utils/flashTransfer'
+import type {
+    FlashTransferRequest,
+    FlashTransferResponse,
+    FlashTransferRemoteUpload,
+} from '@icalingua/types/FlashTransfer'
 import Adapter, { CookiesDomain } from '@icalingua/types/Adapter'
 import SQLStorageProvider from '@icalingua/storage-providers/SQLStorageProvider'
 import BridgeVersionInfo from '@icalingua/types/BridgeVersionInfo'
 import DatabaseUpgradeProgress from '@icalingua/types/DatabaseUpgradeProgress'
 import IgnoreChatInfo from '@icalingua/types/IgnoreChatInfo'
 import LoginForm from '@icalingua/types/LoginForm'
-import Message from '@icalingua/types/Message'
-import MessagePageOptions from '@icalingua/types/MessagePage'
+import Message, { MessageReactionRequest } from '@icalingua/types/Message'
+import MessagePageOptions, { MessagePagination, MessageSearchPagination } from '@icalingua/types/MessagePage'
 import OnlineData from '@icalingua/types/OnlineData'
 import RoamingStamp from '@icalingua/types/RoamingStamp'
-import Room from '@icalingua/types/Room'
+import Room, { RoomNotifyMode } from '@icalingua/types/Room'
 import SearchableFriend from '@icalingua/types/SearchableFriend'
 import SendMessageParams from '@icalingua/types/SendMessageParams'
+import type { StickerSearchPage } from '@icalingua/types/StickerSearch'
+import { FavoriteRequest, FavoriteResponse } from '@icalingua/types/Favorites'
 import axios from 'axios'
 import { app, dialog, Notification as ElectronNotification } from 'electron'
 import { fileTypeFromBuffer } from 'file-type'
 import { Notification } from 'freedesktop-notifications'
 import fs from 'fs'
 import { sign } from '@noble/ed25519'
-import { DeviceEventData, FakeMessage, FileElem, FriendInfo, GroupInfo, MemberInfo } from 'oicq-icalingua-plus-plus'
+import {
+    DeviceEventData,
+    FakeMessage,
+    FileElem,
+    FriendInfo,
+    GroupInfo,
+    MemberInfo,
+    LoginAuthEventData,
+} from 'oicq-icalingua-plus-plus'
 import path from 'path'
 import { io, Socket } from 'socket.io-client'
 import formatDate from '../../utils/formatDate'
 import getAvatarUrl from '../../utils/getAvatarUrl'
-import getStaticPath from '../../utils/getStaticPath'
 import { newIcalinguaWindow } from '../../utils/IcalinguaWindow'
+import { openSliderCaptcha } from '../utils/sliderCaptcha'
 import { updateAppMenu } from '../ipc/menuManager'
 import avatarCache from '../utils/avatarCache'
 import { getConfig } from '../utils/configManager'
 import errorHandler from '../utils/errorHandler'
 import getBuildInfo from '../utils/getBuildInfo'
 import isInlineReplySupported from '../utils/isInlineReplySupported'
-import { createTray, updateTrayIcon } from '../utils/trayManager'
+import { createTray, updateTrayIcon, updateTrayMenu } from '../utils/trayManager'
+import {
+    getEffectiveNotificationMode,
+    normalizeRoomNotifyMode,
+    notifyModeToPriority,
+    priorityToNotifyMode,
+    shouldIncludeUnreadRoom,
+    shouldNotifyIncoming,
+} from '../../utils/notificationMode'
 import ui from '../utils/ui'
 import { checkUpdate, getCachedUpdate } from '../utils/updateChecker'
 import {
     getLoginWindow,
     getMainWindow,
     isAppLocked,
+    isRoomActivelyFocused,
     loadMainWindow,
     sendDatabaseUpgradeProgress,
     sendToLoginWindow,
     showLoginWindow,
     tryToShowAllWindows,
 } from '../utils/windowManager'
-import { updateNoctaliaRoom, updateNoctaliaOnlineData, updateNoctaliaRooms } from '../utils/noctaliaServer'
+import { updateNoctaliaOnlineData, updateNoctaliaRooms } from '../utils/noctaliaServer'
 import ChatGroup from '@icalingua/types/ChatGroup'
 import SpecialFeature from '@icalingua/types/SpecialFeature'
 import removeGroupNameEmotes from '../../utils/removeGroupNameEmotes'
 import { spacingNotification } from '../../utils/panguSpacing'
 import crypto from 'crypto'
 import si from 'systeminformation'
+import { getStickersDir } from '../utils/stickerGroups'
+import { StickerSyncController } from '../utils/stickerSyncEngine'
 
 // 这是所对应服务端协议的版本号，如果协议有变动比如说调整了 API 才会更改。
 // 如果只是功能上的变动的话就不会改这个版本号，混用协议版本相同的服务端完全没有问题
-const EXCEPTED_PROTOCOL_VERSION = '2.26.3'
+const EXCEPTED_PROTOCOL_VERSION = '2.26.10'
 
 let socket: Socket
 let uin = 0
@@ -72,6 +101,35 @@ let localStorageUin = 0
 let localStorageInit: Promise<SQLStorageProvider | null>
 let localStorageWriteQueue = Promise.resolve()
 let localStorageClosePromise: Promise<void>
+let remoteSupportsSearchCursor = false
+let remoteSupportsHistoryCursor = false
+let remoteSupportsStickerSync = false
+let remoteSupportsNotifyMode = false
+let remoteSupportsNotificationSync = false
+let stickerSyncController: StickerSyncController | null = null
+const FETCH_MESSAGES_BY_SENDER_TIMEOUT = 30_000
+const readRoomState = { unreadCount: 0, at: false, atMessageId: null }
+
+const ensureStickerSyncController = () => {
+    if (!stickerSyncController) {
+        stickerSyncController = new StickerSyncController(
+            getStickersDir(),
+            path.join(app.getPath('userData'), 'sticker_sync_baseline.json'),
+        )
+    }
+    return stickerSyncController
+}
+
+const syncStickerControllerConfig = () => {
+    ensureStickerSyncController().configure({
+        enabled: getConfig().bridgeStickerSync === true,
+        socket: socket?.connected ? socket : null,
+        serverUrl: getConfig().server || '',
+        supported: remoteSupportsStickerSync,
+    })
+}
+
+const hasUnread = (room: Room) => !!(room.unreadCount || room.at || room.atMessageId)
 
 const ensureLocalStorage = (accountUin = uin): Promise<SQLStorageProvider | null> => {
     if (!getConfig().bridgeLocalDatabaseSync || !accountUin) return Promise.resolve(null)
@@ -89,7 +147,10 @@ const ensureLocalStorage = (accountUin = uin): Promise<SQLStorageProvider | null
             },
             errorHandler,
         )
-        storage.onUpgradeProgress = (progress) => sendDatabaseUpgradeProgress(progress)
+        storage.onUpgradeProgress = (progress) => {
+            sendDatabaseUpgradeProgress(progress)
+            if (!progress.active) void updateAppMenu()
+        }
         await storage.connect()
         localStorage = storage
         console.log(`Bridge 本地数据库同步已启用：${accountUin}`)
@@ -117,9 +178,20 @@ const queueLocalStorageWrite = (write: (storage: SQLStorageProvider) => Promise<
         .catch((error) => errorHandler(error, true))
 }
 
-const upsertLocalRoom = async (storage: SQLStorageProvider, room: Room) => {
-    if (await storage.getRoom(room.roomId)) await storage.updateRoom(room.roomId, room)
-    else await storage.addRoom(room)
+const rememberRoom = (room: Room) => {
+    const index = rooms.findIndex((entry) => entry.roomId === room.roomId)
+    if (index === -1) rooms.unshift(room)
+    else rooms[index] = { ...rooms[index], ...room }
+    updateNoctaliaRooms(rooms)
+}
+
+const clearCachedRoomUnread = (roomId: number): boolean => {
+    ui.clearRoomUnread(roomId)
+    const room = rooms.find((entry) => entry.roomId === roomId)
+    if (room && !hasUnread(room)) return false
+    if (room) rememberRoom({ ...room, ...readRoomState })
+    queueLocalStorageWrite((storage) => storage.updateRoom(roomId, readRoomState))
+    return true
 }
 
 const upsertLocalChatGroup = async (storage: SQLStorageProvider, chatGroup: ChatGroup) => {
@@ -185,41 +257,28 @@ const attachSocketEvents = () => {
         sendDatabaseUpgradeProgress({ active: false, step: 0, total: 0, message: '' }, 'bridge')
         void updateAppMenu()
     })
+    socket.on('stickerSyncUpdated', () => {
+        if (getConfig().bridgeStickerSync && remoteSupportsStickerSync) {
+            ensureStickerSyncController().scheduleSync(200)
+        }
+    })
     socket.on('dbUpgradeProgress', (progress: DatabaseUpgradeProgress) => {
         sendDatabaseUpgradeProgress(progress, 'bridge')
         if (!progress.active) void updateAppMenu()
     })
-    socket.on('updateRoom', async (room: Room) => {
-        if (room.roomId === ui.getSelectedRoomId() && getMainWindow().isFocused() && getMainWindow().isVisible()) {
-            //把它点掉
-            room.unreadCount = 0
-            room.at = false
-            room.atMessageId = null
-            adapter.clearRoomUnread(room.roomId)
+    socket.on('updateRoom', (room: Room, markRead = true) => {
+        if (markRead && hasUnread(room) && isRoomActivelyFocused(room.roomId)) {
+            socket.emit('updateRoom', room.roomId, readRoomState)
+            room = { ...room, ...readRoomState }
         }
+        rememberRoom(room)
         ui.updateRoom(room)
-        try {
-            Object.assign(
-                rooms.find((e) => e.roomId === room.roomId),
-                room,
-            )
-        } catch (e) {
-            errorHandler(e, true)
-        }
-        queueLocalStorageWrite((storage) => upsertLocalRoom(storage, room))
-        await updateTrayIcon()
-        updateNoctaliaRoom(room)
+        queueLocalStorageWrite((storage) => storage.syncBridgeSnapshot({ rooms: [room] }))
     })
     socket.on('addMessage', ({ roomId, message }: { roomId: number; message: Message }) => {
         ui.addMessage(roomId, message)
         queueLocalStorageWrite((storage) => storage.addMessage(roomId, message))
-        if (
-            typeof message._id === 'string' &&
-            roomId === ui.getSelectedRoomId() &&
-            getMainWindow().isFocused() &&
-            getMainWindow().isVisible()
-        )
-            adapter.reportRead(message._id)
+        if (typeof message._id === 'string' && isRoomActivelyFocused(roomId)) adapter.reportRead(message._id)
     })
     socket.on('deleteMessage', (messageId: string | number) => {
         ui.deleteMessage(messageId)
@@ -230,33 +289,43 @@ const attachSocketEvents = () => {
             }),
         )
     })
+    socket.on('removeMessages', (payload: { roomId?: number; messageIds?: (string | number)[] } | null) => {
+        const roomId = Number(payload?.roomId || 0)
+        const messageIds = Array.isArray(payload?.messageIds) ? payload.messageIds : []
+        if (!messageIds.length) return
+        ui.removeMessages(roomId, messageIds)
+        if (Number.isSafeInteger(roomId) && roomId !== 0) {
+            queueLocalStorageWrite((storage) => storage.removeMessages(roomId, messageIds))
+        }
+    })
     socket.on('setOnline', ui.setOnline)
     socket.on('setOffline', ui.setOffline)
-    socket.on(
-        'onlineData',
-        async (data: { online: boolean; nick: string; uin: number; sysInfo: string; bkn: number }) => {
-            uin = data.uin
-            bkn = data.bkn
-            nickname = data.nick
-            if (getConfig().bridgeLocalDatabaseSync) ensureLocalStorage(data.uin)
-            if (!loggedIn) {
-                loggedIn = true
-                await loadMainWindow()
-                await createTray()
-            }
-            if (getLoginWindow()) getLoginWindow().close()
-            cachedOnlineData = {
-                ...data,
-                priority: getConfig().priority,
-                serverInfo: data.sysInfo,
-                updateCheck: getConfig().updateCheck,
-            }
-            adapter.sendOnlineData()
-            updateNoctaliaOnlineData(data.uin, data.nick)
-            await updateTrayIcon(true)
-            await updateAppMenu()
-        },
-    )
+    socket.on('onlineData', async (data: OnlineData & { sysInfo: string }) => {
+        uin = data.uin
+        bkn = data.bkn
+        nickname = data.nick
+        cachedOnlineData = {
+            ...data,
+            priority: getConfig().priority,
+            serverInfo: data.sysInfo,
+            updateCheck: getConfig().updateCheck,
+        }
+        if (getConfig().bridgeLocalDatabaseSync) ensureLocalStorage(data.uin)
+        syncStickerControllerConfig()
+        if (getConfig().bridgeStickerSync && remoteSupportsStickerSync) {
+            ensureStickerSyncController().scheduleSync(300)
+        }
+        if (!loggedIn) {
+            loggedIn = true
+            await loadMainWindow()
+            await createTray()
+        }
+        if (getLoginWindow()) getLoginWindow().close()
+        adapter.sendOnlineData()
+        updateNoctaliaOnlineData(data.uin, data.nick)
+        await updateTrayIcon(true)
+        await updateAppMenu()
+    })
     socket.on('setShutUp', ui.setShutUp)
     socket.on('message', ui.message)
     socket.on('messageError', ui.messageError)
@@ -264,31 +333,15 @@ const attachSocketEvents = () => {
     socket.on('addMessageText', ui.addMessageText)
     socket.on('notifyMessage', ui.notify)
     socket.on('setAllRooms', (serverRooms: Room[] = []) => {
-        rooms = serverRooms
+        rooms = serverRooms.slice()
         ui.setAllRooms(rooms)
         updateNoctaliaRooms(rooms)
-        queueLocalStorageWrite(async (storage) => {
-            const localRoomIds = new Set((await storage.getAllRooms()).map(({ roomId }) => roomId))
-            await Promise.all(
-                serverRooms.map((room) =>
-                    localRoomIds.has(room.roomId) ? storage.updateRoom(room.roomId, room) : storage.addRoom(room),
-                ),
-            )
-        })
+        queueLocalStorageWrite((storage) => storage.syncBridgeSnapshot({ rooms: serverRooms }))
     })
     socket.on('setAllChatGroups', (serverChatGroups: ChatGroup[] = []) => {
-        chatGroups = serverChatGroups
+        chatGroups = serverChatGroups.map((group) => ({ ...group }))
         ui.setAllChatGroups(chatGroups)
-        queueLocalStorageWrite(async (storage) => {
-            const localChatGroupNames = new Set((await storage.getAllChatGroups()).map(({ name }) => name))
-            await Promise.all(
-                serverChatGroups.map((chatGroup) =>
-                    localChatGroupNames.has(chatGroup.name)
-                        ? storage.updateChatGroup(chatGroup.name, chatGroup)
-                        : storage.addChatGroup(chatGroup),
-                ),
-            )
-        })
+        queueLocalStorageWrite((storage) => storage.syncBridgeSnapshot({ chatGroups: serverChatGroups }))
     })
     socket.on('closeLoading', ui.closeLoading)
     socket.on('notifyError', ui.notifyError)
@@ -302,12 +355,7 @@ const attachSocketEvents = () => {
     socket.on('renewMessageURL', ({ messageId, URL }: { messageId: string | number; URL: string }) => {
         ui.renewMessageURL(messageId, URL)
     })
-    socket.on('syncRead', (roomId: number) => {
-        ui.clearRoomUnread(roomId)
-        queueLocalStorageWrite((storage) =>
-            storage.updateRoom(roomId, { unreadCount: 0, at: false, atMessageId: null }),
-        )
-    })
+    socket.on('syncRead', clearCachedRoomUnread)
     socket.on('setMessages', ({ roomId, messages }: { roomId: number; messages: Message[] }) => {
         if (roomId === ui.getSelectedRoomId()) ui.setMessages(messages)
         queueLocalStorageWrite((storage) => persistLocalMessages(storage, roomId, messages))
@@ -322,21 +370,24 @@ const attachSocketEvents = () => {
         'notify',
         async (data: {
             priority: 1 | 2 | 3 | 4 | 5
+            notifyMode?: RoomNotifyMode
             roomId: number
             at: string | boolean
             data: { title: string; body: string; hasReply: boolean; replyPlaceholder: string }
             isSelfMsg: boolean
             image?: string
         }) => {
+            const cfg = getConfig()
+            const mode = getEffectiveNotificationMode(cfg.notificationMode, remoteSupportsNotifyMode)
             if (
                 !isAppLocked() &&
-                (!getMainWindow().isFocused() ||
-                    !getMainWindow().isVisible() ||
-                    data.roomId !== ui.getSelectedRoomId() ||
-                    isSteamVrRunning) &&
-                (data.priority >= getConfig().priority || data.at === true || (data.at && !getConfig().disableAtAll)) &&
+                (!isRoomActivelyFocused(data.roomId) || isSteamVrRunning) &&
+                shouldNotifyIncoming(
+                    { roomId: data.roomId, priority: data.priority, notifyMode: data.notifyMode, at: data.at },
+                    { mode, globalPriority: cfg.priority, disableAtAll: cfg.disableAtAll },
+                ) &&
                 !data.isSelfMsg &&
-                !getConfig().disableNotification
+                !cfg.disableNotification
             ) {
                 if (data.data.body === '[窗口抖动]') {
                     tryToShowAllWindows()
@@ -453,9 +504,10 @@ const attachSocketEvents = () => {
     )
     socket.on('requestSetup', async (data: LoginForm) => {
         console.log('bridge 未登录')
+        const previousOnlineData = cachedOnlineData
         account = data
         const disabledFeatures = await adapter.getDisabledFeatures()
-        showLoginWindow(true, disabledFeatures.includes('IdLogin'))
+        if (cachedOnlineData === previousOnlineData) showLoginWindow(true, disabledFeatures.includes('IdLogin'))
     })
     socket.on('fatal', async (message: string) => {
         socket.off('connect_error')
@@ -466,24 +518,24 @@ const attachSocketEvents = () => {
         })
         app.quit()
     })
-    socket.on('login-verify', async (url: string) => {
+    socket.on('login-verify', async (data: LoginAuthEventData) => {
+        console.log(data)
         const veriWin = newIcalinguaWindow({
             height: 500,
             width: 500,
-            webPreferences: {},
+            webPreferences: {
+                nodeIntegration: false,
+                contextIsolation: false,
+            },
         })
         veriWin.on('close', () => {
             socket.emit('login-verify-reLogin')
         })
+        const inject = `window.__INITIAL_STATE__.deviceInfo = ${JSON.stringify(data.device)};`
         veriWin.webContents.on('did-finish-load', function () {
-            veriWin.webContents.executeJavaScript(
-                'console.log=(a)=>{' +
-                    'if(typeof a === "string"&&' +
-                    'a.includes("手Q扫码验证[新设备] - 验证成功页[兼容老版本] - 点击「前往登录QQ」"))' +
-                    'window.close()}',
-            )
+            veriWin.webContents.executeJavaScript(inject)
         })
-        veriWin.loadURL(url.replace('safe/verify', 'safe/qrcode'))
+        veriWin.loadURL(data.url)
     })
     socket.on('login-qrcodeLogin', (url: string) => {
         sendToLoginWindow('qrcodeLogin', url)
@@ -497,22 +549,9 @@ const attachSocketEvents = () => {
         sendToLoginWindow('error', message)
     })
     socket.on('login-slider', (url: string) => {
-        const veriWin = newIcalinguaWindow({
-            height: 500,
-            width: 500,
-            webPreferences: {
-                nodeIntegration: true,
-                contextIsolation: false,
-            },
-        })
-        const inject = fs.readFileSync(path.join(getStaticPath(), '/sliderinj.js'), 'utf-8')
-        veriWin.webContents.on('did-finish-load', function () {
-            veriWin.webContents.executeJavaScript(inject)
-        })
-        veriWin.loadURL(url, {
-            userAgent:
-                'Mozilla/5.0 (Linux; Android 7.1.1; MIUI ONEPLUS/A5000_23_17; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/98.0.4758.102 MQQBrowser/6.2 TBS/046403 Mobile Safari/537.36 V1_AND_SQ_8.9.50_3898_YYB_D QQ/8.9.50.10650 NetType/WIFI WebP/0.3.0 AppId/537155599 Pixel/720 StatusBarHeight/36 SimpleUISwitch/0 QQTheme/1000 StudyMode/0 CurrentMode/0 CurrentFontScale/1.0 GlobalDensityScale/1.0285714 AllowLandscape/false InMagicWin/0',
-        })
+        openSliderCaptcha(url, (ticket) => socket.emit('login-slider-ticket', ticket)).catch((error) =>
+            errorHandler(error, true),
+        )
     })
 }
 
@@ -520,6 +559,8 @@ type BridgeUploadResponse = {
     allSuccess: boolean
     uploaded: number[]
 }
+
+let uploadProgressSeq = 0
 
 const uploadFileToBridge = async (
     filePath: string,
@@ -615,8 +656,58 @@ export const uploadGroupFileToBridge = async (
 }
 
 const adapter: Adapter = {
-    getMsgNewURL(id: string): Promise<string> {
-        return new Promise((resolve) => socket.emit('getMsgNewURL', id, resolve))
+    getUserProfile: (uin) => socket.timeout(30000).emitWithAck('getUserProfile', uin),
+    getSelfProfile: () => socket.timeout(30000).emitWithAck('getSelfProfile'),
+    setSelfNickname: (nickname) => socket.timeout(30000).emitWithAck('setSelfNickname', nickname),
+    setSelfSignature: (signature) => socket.timeout(30000).emitWithAck('setSelfSignature', signature),
+    async setSelfAvatar(file) {
+        if (typeof file === 'string' && !file.startsWith('base64://')) {
+            const filePath = file.startsWith('file://') ? fileURLToPath(file) : file
+            if ((await fs.promises.stat(filePath)).size > 10 * 1024 * 1024)
+                throw new Error('头像文件过大（最大支持 10MB）')
+            const fileHash = await uploadFileToBridge(filePath, 'avatar')
+            return socket.timeout(30000).emitWithAck('setSelfAvatar', fileHash)
+        }
+        const bytes = Buffer.isBuffer(file) ? file : Buffer.from(file.slice(9), 'base64')
+        if (bytes.length > 10 * 1024 * 1024) throw new Error('头像文件过大（最大支持 10MB）')
+        const tempDir = await fs.promises.mkdtemp(path.join(app.getPath('temp'), 'icalingua-avatar-'))
+        const filePath = path.join(tempDir, 'avatar')
+        try {
+            await fs.promises.writeFile(filePath, bytes)
+            const fileHash = await uploadFileToBridge(filePath, 'avatar')
+            return await socket.timeout(30000).emitWithAck('setSelfAvatar', fileHash)
+        } finally {
+            await fs.promises.rm(filePath, { force: true })
+            await fs.promises.rmdir(tempDir)
+        }
+    },
+    setGroupCard: (group, member, card) => socket.timeout(30000).emitWithAck('setGroupCard', group, member, card),
+    setGroupAdmin: (group, member, enable) => socket.timeout(30000).emitWithAck('setGroupAdmin', group, member, enable),
+    setGroupSpecialTitle: (group, member, title, duration = -1) =>
+        socket.timeout(30000).emitWithAck('setGroupSpecialTitle', group, member, title, duration),
+    setGroupName: (group, name) => socket.timeout(30000).emitWithAck('setGroupName', group, name),
+    setGroupEssence: (group, messageId, isSet, seq, random) =>
+        socket.timeout(30000).emitWithAck('setGroupEssence', group, messageId, isSet, seq, random),
+    getGroupEssenceMessages: (group, pageIndex = 0, pageSize = 20) =>
+        socket.timeout(30000).emitWithAck('getGroupEssenceMessages', group, pageIndex, pageSize),
+    getGroupHonorInfo: (group, type = 'all') => socket.timeout(30000).emitWithAck('getGroupHonorInfo', group, type),
+    canMigrateLegacyAtMessages: () =>
+        (socket?.connected && cachedOnlineData?.canMigrateLegacyAtMessages === true) || !!localStorage,
+    async migrateLegacyAtMessages() {
+        if (socket?.connected && cachedOnlineData?.canMigrateLegacyAtMessages) {
+            const result: { ok: boolean; error?: string } = await socket.emitWithAck('migrateLegacyAtMessages')
+            if (!result?.ok) throw new Error(result?.error || '旧版 @ 消息迁移失败')
+            return
+        }
+        if (!localStorage) throw new Error('当前 Bridge 不支持迁移旧版 @ 消息')
+        await localStorage.migrateLegacyAtMessages()
+    },
+    async getMsgNewURL(id: string): Promise<string> {
+        if (!socket?.connected) return 'error'
+        return socket
+            .timeout(5000)
+            .emitWithAck('getMsgNewURL', id)
+            .catch(() => 'error')
     },
     getNTPicURLbyFileid(fileId: string, appid: string): Promise<string> {
         return new Promise((resolve) => socket.emit('getNTPicURLbyFileid', fileId, appid, resolve))
@@ -635,7 +726,16 @@ const adapter: Adapter = {
         return new Promise((resolve) => socket.emit('requestGfsToken', gin, resolve))
     },
     async getUnreadRooms(): Promise<Room[]> {
-        return rooms.filter((e) => e.unreadCount && e.priority >= getConfig().priority)
+        const cfg = getConfig()
+        const mode = getEffectiveNotificationMode(cfg.notificationMode, remoteSupportsNotifyMode)
+        return rooms.filter((room) =>
+            shouldIncludeUnreadRoom(room, {
+                mode,
+                globalPriority: cfg.priority,
+                countAtAll: !cfg.disableAtAll,
+                includeAtInPriority: false,
+            }),
+        )
     },
     setGroupKick(gin: number, uin: number): any {
         socket.emit('setGroupKick', gin, uin)
@@ -727,9 +827,10 @@ const adapter: Adapter = {
         })
     },
     addRoom(room: Room) {
-        rooms.unshift(room)
+        rememberRoom(room)
+        ui.updateRoom(room)
         socket.emit('addRoom', room)
-        queueLocalStorageWrite((storage) => upsertLocalRoom(storage, room))
+        queueLocalStorageWrite((storage) => storage.syncBridgeSnapshot({ rooms: [room] }))
     },
     addChatGroup(chatGroup: ChatGroup) {
         chatGroups.unshift(chatGroup)
@@ -742,26 +843,14 @@ const adapter: Adapter = {
     },
     clearRoomUnread(roomId: number) {
         if (!socket) return
-        ui.clearRoomUnread(roomId)
-        const room = rooms.find((e) => e.roomId === roomId)
-        if (room) {
-            room.unreadCount = 0
-            room.at = false
-            room.atMessageId = null
-        }
-        adapter.updateRoom(roomId, { unreadCount: 0, at: false, atMessageId: null })
-        updateTrayIcon()
+        if (clearCachedRoomUnread(roomId)) socket.emit('updateRoom', roomId, readRoomState)
     },
     markRoomUnread(roomId: number) {
         if (!socket) return
         const room = rooms.find((e) => e.roomId === roomId)
         if (!room) return
-        room.unreadCount = Math.max(room.unreadCount || 0, 1)
-        room.at = false
-        room.atMessageId = null
-        ui.updateRoom(room)
-        adapter.updateRoom(roomId, { unreadCount: room.unreadCount, at: false, atMessageId: null })
-        updateTrayIcon()
+        const unread = { ...readRoomState, unreadCount: Math.max(room.unreadCount || 0, 1) }
+        adapter.updateRoom(roomId, unread)
     },
     markMessageUnread(roomId: number, messageId: string) {
         if (!socket) return
@@ -769,15 +858,12 @@ const adapter: Adapter = {
             const count = Math.max(0, Math.trunc(Number(unreadCount) || 0))
             if (!count) return
             const room = rooms.find((e) => e.roomId === roomId)
-            if (!room) return
-            room.unreadCount = count
-            room.at = false
-            room.atMessageId = null
-            ui.updateRoom(room)
-            queueLocalStorageWrite((storage) =>
-                storage.updateRoom(roomId, { unreadCount: count, at: false, atMessageId: null }),
-            )
-            updateTrayIcon()
+            if (!room || (room.unreadCount === count && !room.at && !room.atMessageId)) return
+            const unread = { ...readRoomState, unreadCount: count }
+            const updated = { ...room, ...unread }
+            rememberRoom(updated)
+            ui.updateRoom(updated)
+            queueLocalStorageWrite((storage) => storage.updateRoom(roomId, unread))
         })
     },
     async createBot(form: LoginForm) {
@@ -789,6 +875,22 @@ const adapter: Adapter = {
             socket = io(getConfig().server, {
                 transports: ['websocket'],
             })
+            let versionPromptActive = false
+            let authFailedDuringVersionPrompt = false
+            let retryAuthAfterVersionPrompt = false
+            let acceptedProtocolVersion: string | undefined
+            let currentAuthChallenge = ''
+            let authStopped = false
+
+            const reconnectForAuth = () => {
+                if (authStopped) return
+                authFailedDuringVersionPrompt = false
+                retryAuthAfterVersionPrompt = false
+                currentAuthChallenge = ''
+                if (socket.connected) socket.disconnect()
+                socket.connect()
+            }
+
             socket.once('connect_error', async (e) => {
                 errorHandler(e, true)
                 await dialog.showMessageBox(getMainWindow(), {
@@ -799,30 +901,104 @@ const adapter: Adapter = {
                 app.quit()
             })
             socket.on('requireAuth', async (salt: string, version: BridgeVersionInfo) => {
+                currentAuthChallenge = salt
                 versionInfo = version
-                if (version.protocolVersion !== EXCEPTED_PROTOCOL_VERSION && !getConfig().disableBridgeVersionCheck) {
+
+                if (
+                    version.protocolVersion !== EXCEPTED_PROTOCOL_VERSION &&
+                    !getConfig().disableBridgeVersionCheck &&
+                    acceptedProtocolVersion !== version.protocolVersion
+                ) {
+                    versionPromptActive = true
                     const action = await dialog.showMessageBox(getMainWindow(), {
                         title: '提示',
                         message: `当前版本的 Icalingua++ 要求 Bridge 的协议版本为 ${EXCEPTED_PROTOCOL_VERSION}，而服务器的协议版本为 ${version.protocolVersion}`,
                         buttons: ['继续', '退出'],
                         defaultId: 1,
                     })
+                    versionPromptActive = false
                     if (action.response === 1) {
+                        authStopped = true
+                        currentAuthChallenge = ''
+                        socket.disconnect()
                         app.quit()
                         return
                     }
+                    acceptedProtocolVersion = version.protocolVersion
+                    retryAuthAfterVersionPrompt = true
                 }
-                socket.emit('auth', await sign(salt, getConfig().privateKey))
+
+                if (authStopped || authFailedDuringVersionPrompt || !socket.connected) {
+                    if (authFailedDuringVersionPrompt || !socket.connected) reconnectForAuth()
+                    return
+                }
+
+                const signature = await sign(salt, getConfig().privateKey)
+                if (authStopped || currentAuthChallenge !== salt || !socket.connected) {
+                    if (!authStopped && currentAuthChallenge !== salt) return
+                    if (!authStopped) reconnectForAuth()
+                    return
+                }
+                socket.emit('auth', signature, 'main', true)
                 console.log('已向服务端提交身份验证')
             })
-            socket.once('authSucceed', attachSocketEvents)
-            socket.once('authFailed', async () => {
+            socket.on(
+                'authSucceed',
+                (capabilities?: {
+                    searchCursor?: boolean
+                    historyCursor?: boolean
+                    stickerSync?: boolean
+                    notifyMode?: boolean
+                    syncNotificationSettings?: boolean
+                }) => {
+                    remoteSupportsSearchCursor = capabilities?.searchCursor === true
+                    remoteSupportsHistoryCursor = capabilities?.historyCursor === true
+                    remoteSupportsStickerSync = capabilities?.stickerSync === true
+                    remoteSupportsNotifyMode = capabilities?.notifyMode === true
+                    remoteSupportsNotificationSync = capabilities?.syncNotificationSettings === true
+                    syncStickerControllerConfig()
+                    ui.updateNotificationCapabilities({
+                        supportsNotifyMode: remoteSupportsNotifyMode,
+                        supportsNotificationSync: remoteSupportsNotificationSync,
+                    })
+                    void updateAppMenu()
+                    void updateTrayMenu()
+                    void updateTrayIcon()
+                },
+            )
+            socket.once('authSucceed', () => {
+                retryAuthAfterVersionPrompt = false
+                authFailedDuringVersionPrompt = false
+                attachSocketEvents()
+            })
+            socket.on('authFailed', async () => {
+                if (versionPromptActive || retryAuthAfterVersionPrompt) {
+                    authFailedDuringVersionPrompt = true
+                    if (!versionPromptActive) reconnectForAuth()
+                    return
+                }
                 await dialog.showMessageBox(getMainWindow(), {
                     title: '错误',
                     message: '认证失败',
                     type: 'error',
                 })
                 app.quit()
+            })
+            socket.on('disconnect', () => {
+                remoteSupportsSearchCursor = false
+                remoteSupportsHistoryCursor = false
+                remoteSupportsStickerSync = false
+                remoteSupportsNotifyMode = false
+                remoteSupportsNotificationSync = false
+                syncStickerControllerConfig()
+                ui.updateNotificationCapabilities({
+                    supportsNotifyMode: false,
+                    supportsNotificationSync: false,
+                })
+                void updateAppMenu()
+                void updateTrayMenu()
+                void updateTrayIcon()
+                if (versionPromptActive) authFailedDuringVersionPrompt = true
             })
         }
     },
@@ -840,6 +1016,33 @@ const adapter: Adapter = {
                 reveal: false,
             }),
         )
+    },
+    async removeMessages(
+        roomId: number,
+        messageIds: (string | number)[],
+    ): Promise<{ ok: boolean; removedIds?: string[]; error?: string }> {
+        const normalizedIds = Array.from(
+            new Set(
+                (Array.isArray(messageIds) ? messageIds : [])
+                    .filter((id) => id !== undefined && id !== null && String(id) !== '')
+                    .map((id) => String(id)),
+            ),
+        )
+        if (!normalizedIds.length) return { ok: false, error: '未指定要删除的消息' }
+        if (!socket?.connected) return { ok: false, error: 'Bridge 未连接' }
+        try {
+            const res: { ok: boolean; removedIds?: string[]; error?: string } = await socket
+                .timeout(10000)
+                .emitWithAck('removeMessages', { roomId, messageIds: normalizedIds })
+            if (res?.ok) {
+                const syncIds = Array.from(new Set([...normalizedIds, ...(res.removedIds || [])]))
+                ui.removeMessages(roomId, syncIds)
+                queueLocalStorageWrite((storage) => storage.removeMessages(roomId, syncIds))
+            }
+            return res || { ok: false, error: 'Bridge 未返回删除结果' }
+        } catch (error) {
+            return { ok: false, error: error instanceof Error ? error.message : String(error) }
+        }
     },
     hideMessage(roomId: number, messageId: string) {
         ui.hideMessage(messageId, roomId)
@@ -863,8 +1066,7 @@ const adapter: Adapter = {
     },
     fetchMessages(roomId: number, options: MessagePageOptions): Promise<Message[]> {
         const initialPage = !options?.before && !options?.after
-        if (initialPage) adapter.clearCurrentRoomUnread()
-        updateTrayIcon()
+        if (initialPage) clearCachedRoomUnread(roomId)
         return new Promise((resolve, reject) => {
             socket.emit('fetchMessages', roomId, options || {}, (messages: Message[]) => {
                 if (initialPage) currentLoadedMessagesCount = messages.length
@@ -874,9 +1076,10 @@ const adapter: Adapter = {
             })
         })
     },
-    fetchImageMessages(roomId: number, offset: number, endTime?: number): Promise<Message[]> {
+    fetchImageMessages(roomId: number, pagination: MessagePagination, endTime?: number): Promise<Message[]> {
         return new Promise((resolve, reject) => {
-            socket.emit('fetchImageMessages', roomId, offset, endTime, (messages: Message[]) => {
+            const page = typeof pagination === 'number' || remoteSupportsHistoryCursor ? pagination : pagination.offset
+            socket.emit('fetchImageMessages', roomId, page, endTime, (messages: Message[]) => {
                 queueLocalStorageWrite((storage) => persistLocalMessages(storage, roomId, messages))
                 resolve(messages)
             })
@@ -895,9 +1098,23 @@ const adapter: Adapter = {
             socket.emit('resolveUnreadTargetMessageId', roomId, unreadCount, resolve)
         })
     },
-    fetchMessagesBySender(roomId: number, senderId: number, offset: number): Promise<Message[]> {
+    fetchMessagesBySender(
+        roomId: number,
+        senderId: number,
+        pagination: MessagePagination,
+        snapshotTime?: number,
+    ): Promise<Message[]> {
         return new Promise((resolve, reject) => {
-            socket.emit('fetchMessagesBySender', roomId, senderId, offset, (messages: Message[]) => {
+            let settled = false
+            const timer = setTimeout(() => {
+                settled = true
+                reject(new Error('fetchMessagesBySender 响应超时'))
+            }, FETCH_MESSAGES_BY_SENDER_TIMEOUT)
+            const page = typeof pagination === 'number' || remoteSupportsHistoryCursor ? pagination : pagination.offset
+            socket.emit('fetchMessagesBySender', roomId, senderId, page, snapshotTime, (messages: Message[]) => {
+                if (settled) return
+                settled = true
+                clearTimeout(timer)
                 queueLocalStorageWrite((storage) => persistLocalMessages(storage, roomId, messages))
                 resolve(messages)
             })
@@ -906,7 +1123,7 @@ const adapter: Adapter = {
     searchMessages(
         roomId: number,
         keyword: string,
-        offset: number,
+        pagination: MessageSearchPagination,
         senderId?: number,
         startTime?: number,
         endTime?: number,
@@ -916,13 +1133,13 @@ const adapter: Adapter = {
                 queueLocalStorageWrite((storage) => persistLocalMessages(storage, roomId, messages))
                 resolve(messages)
             }
-            socket.emit('searchMessages', roomId, keyword, offset, senderId, startTime, endTime, handleMessages)
+            const page = typeof pagination === 'number' || remoteSupportsSearchCursor ? pagination : pagination.offset
+            socket.emit('searchMessages', roomId, keyword, page, senderId, startTime, endTime, handleMessages)
         })
     },
-    getFirstUnreadRoom(): Promise<Room> {
-        return new Promise((resolve, reject) => {
-            socket.emit('getFirstUnreadRoom', getConfig().priority, resolve)
-        })
+    async getFirstUnreadRoom(): Promise<Room> {
+        const unread = await adapter.getUnreadRooms()
+        return unread.reduce<Room>((latest, room) => (!latest || room.utime > latest.utime ? room : latest), null)
     },
     getForwardMsg(resId: string, fileName?: string) {
         return new Promise((resolve, reject) => {
@@ -950,7 +1167,7 @@ const adapter: Adapter = {
     getNickname: () => nickname,
     getAccount: () => account,
     async getUnreadCount(): Promise<number> {
-        return rooms.filter((e) => e.unreadCount && e.priority >= getConfig().priority).length
+        return (await adapter.getUnreadRooms()).length
     },
     ignoreChat(data: IgnoreChatInfo) {
         socket.emit('ignoreChat', data)
@@ -960,6 +1177,7 @@ const adapter: Adapter = {
         })
     },
     logOut() {
+        stickerSyncController?.stop()
         socket?.disconnect()
         return closeLocalStorage()
     },
@@ -995,6 +1213,22 @@ const adapter: Adapter = {
     },
     renewMessageURL(roomId: number, messageId: string | number, URL: string) {
         socket.emit('renewMessageURL', roomId, messageId, URL)
+    },
+    canSearchEmoticons: () => cachedOnlineData?.canSearchEmoticons === true,
+    async searchEmoticons(keyword: string, cursor = ''): Promise<StickerSearchPage> {
+        if (!socket?.connected) throw new Error('Bridge 未连接')
+        const page: StickerSearchPage | { error: string } = await socket
+            .timeout(10000)
+            .emitWithAck('searchEmoticons', keyword, cursor)
+        if (!page) throw new Error('Bridge 返回了无效的表情搜索结果')
+        if ('error' in page) throw new Error(page.error)
+        return page
+    },
+    canSetMessageReaction: () => cachedOnlineData?.canSetMessageReaction === true,
+    async setMessageReaction(request: MessageReactionRequest) {
+        if (!socket?.connected) throw new Error('Bridge 未连接')
+        const error: string | null = await socket.timeout(10000).emitWithAck('setMessageReaction', request)
+        if (error) throw new Error(error)
     },
     sendGroupPoke(gin: number, uin: number) {
         socket.emit('sendGroupPoke', gin, uin)
@@ -1055,7 +1289,10 @@ const adapter: Adapter = {
             return
         } else if (data.file) {
             const fileName = data.file.path.split('\\').pop().split('/').pop()
-            const progress = ui.notifyProgress('uploadFile-' + data.file.path, '正在上传到 bridge: ' + fileName)
+            const progress = ui.notifyProgress(
+                `uploadFile-${++uploadProgressSeq}-${data.file.path}`,
+                '正在上传到 bridge: ' + fileName,
+            )
             try {
                 data.file.path = await uploadFileToBridge(data.file.path, fileName, (value) => progress.value(value))
             } catch (e) {
@@ -1084,7 +1321,41 @@ const adapter: Adapter = {
     },
     setRoomPriority(roomId: number, priority: 1 | 2 | 3 | 4 | 5) {
         socket.emit('setRoomPriority', roomId, priority)
-        queueLocalStorageWrite((storage) => storage.updateRoom(roomId, { priority }))
+        const existing = rooms.find((entry) => entry.roomId === roomId)
+        const notifyMode = priorityToNotifyMode(priority, existing?.notifyMode)
+        queueLocalStorageWrite((storage) => storage.updateRoom(roomId, { priority, notifyMode }))
+    },
+    canUseNotifyMode: () => !!socket?.connected && remoteSupportsNotifyMode,
+    canSyncNotificationSettings: () => !!socket?.connected && remoteSupportsNotificationSync,
+    setRoomNotifyMode(roomId: number, notifyMode: RoomNotifyMode) {
+        const isGroup = roomId < 0
+        const normalized = normalizeRoomNotifyMode(notifyMode, isGroup)
+        if (normalized === undefined) return
+        socket.emit('setRoomNotifyMode', roomId, normalized)
+        const priority = notifyModeToPriority(normalized, isGroup)
+        queueLocalStorageWrite((storage) => storage.updateRoom(roomId, { notifyMode: normalized, priority }))
+    },
+    syncNotificationSettings(): Promise<{ ok: boolean; syncedGroups: number; error?: string }> {
+        if (!socket?.connected) {
+            return Promise.resolve({ ok: false, syncedGroups: 0, error: 'Bridge 未连接，请连接后重试' })
+        }
+        if (!remoteSupportsNotificationSync) {
+            return Promise.resolve({ ok: false, syncedGroups: 0, error: '当前协议适配器不支持同步 QQ 通知设置' })
+        }
+        return new Promise((resolve) => {
+            let settled = false
+            const timer = setTimeout(() => {
+                if (settled) return
+                settled = true
+                resolve({ ok: false, syncedGroups: 0, error: '同步 QQ 通知设置超时，请重试' })
+            }, 30_000)
+            socket.emit('syncNotificationSettings', (res?: { ok: boolean; syncedGroups: number; error?: string }) => {
+                if (settled) return
+                settled = true
+                clearTimeout(timer)
+                resolve(res || { ok: false, syncedGroups: 0, error: '服务端未返回有效结果' })
+            })
+        })
     },
     sliderLogin(ticket: string): void {
         socket.emit('login-slider-ticket', ticket)
@@ -1093,14 +1364,12 @@ const adapter: Adapter = {
         socket.emit('updateMessage', roomId, messageId, message)
         queueLocalStorageWrite((storage) => persistLocalMessageUpdate(storage, roomId, messageId, message))
     },
-    updateRoom(roomId: number, room: object) {
-        try {
-            Object.assign(
-                rooms.find((e) => e.roomId === roomId),
-                room,
-            )
-        } catch (e) {
-            errorHandler(e, true)
+    updateRoom(roomId: number, room: Partial<Room>) {
+        const existing = rooms.find((entry) => entry.roomId === roomId)
+        if (existing) {
+            const updated = { ...existing, ...room }
+            rememberRoom(updated)
+            if (room.unreadCount !== undefined) ui.updateRoom(updated)
         }
         socket.emit('updateRoom', roomId, room)
         queueLocalStorageWrite((storage) => storage.updateRoom(roomId, room))
@@ -1145,6 +1414,100 @@ const adapter: Adapter = {
             })
         })
     },
+    // Official 2.26.10 bridges support the capabilities request without advertising it in onlineData.
+    canUseFlashTransfer: () =>
+        cachedOnlineData?.canUseFlashTransfer ?? versionInfo?.protocolVersion === EXCEPTED_PROTOCOL_VERSION,
+    async flashTransferRequest(
+        request: FlashTransferRequest,
+        onProgress?: (progress: number) => void,
+    ): Promise<FlashTransferResponse> {
+        const connection = socket
+        if (!connection?.connected) return { ok: false, error: 'Bridge 未连接，请连接后重试' }
+        const send = (payload: FlashTransferRequest): Promise<FlashTransferResponse> => {
+            if (!connection.connected) return Promise.resolve({ ok: false, error: 'Bridge 已断开连接，请重新上传' })
+            return new Promise((resolve) => {
+                connection
+                    .timeout(120000)
+                    .emit('flashTransferRequest', payload, (error: Error, response: FlashTransferResponse) => {
+                        if (error) resolve({ ok: false, error: 'Bridge 闪传请求超时，请检查连接及 Bridge 版本' })
+                        else resolve(response || { ok: false, error: 'Bridge 返回了无效的闪传响应' })
+                    })
+            })
+        }
+        if (request.action !== 'upload') return send(request)
+        if (typeof FlashTransfer?.upload !== 'function')
+            return { ok: false, error: '当前 oicq 不支持闪传客户端直传，请更新 oicq' }
+        try {
+            const capability = await send({ action: 'capabilities' })
+            if (!capability.ok) return capability
+            if (capability.data?.client_upload_version !== 2)
+                return { ok: false, error: 'Bridge 不支持闪传客户端直传，请更新 Bridge 及其 oicq' }
+            const call = async (payload: FlashTransferRequest) => {
+                const response = await send(payload)
+                if (!response.ok)
+                    throw Object.assign(new Error(response.error || '闪传控制操作失败'), { code: response.code })
+                return response.data
+            }
+            const data = await FlashTransfer.upload<FlashTransferRemoteUpload>(
+                buildFlashTransferFiles(request.entries),
+                {
+                    create: (name, options) => call({ action: 'create', name, options }),
+                    async addFiles(task, files) {
+                        const added = []
+                        for (let index = 0; index < files.length; index += 100)
+                            added.push(
+                                ...(await call({
+                                    action: 'add_files',
+                                    task,
+                                    metadata: files.slice(index, index + 100),
+                                    metadata_offset: index,
+                                    metadata_total: files.length,
+                                })),
+                            )
+                        return added
+                    },
+                    applyUpload: (task, file, source) =>
+                        call({
+                            action: 'apply_upload',
+                            task,
+                            file,
+                            source: {
+                                name: source.name,
+                                size: source.size,
+                                md5: Buffer.isBuffer(source.md5) ? source.md5.toString('hex') : source.md5,
+                                sha1: Buffer.isBuffer(source.sha1) ? source.sha1.toString('hex') : source.sha1,
+                            },
+                        }),
+                    completeFile: (ticket) => call({ action: 'complete_file', upload_id: ticket.upload_id }),
+                    submit: (task_id) => call({ action: 'submit', task_id }),
+                },
+                request.name?.trim() || undefined,
+                (value) => onProgress?.(Number(value)),
+                { timeout: 120000 },
+            )
+            return { ok: true, data }
+        } catch (error) {
+            if (error.task?.task_id && connection.connected)
+                connection.emit(
+                    'flashTransferRequest',
+                    { action: 'release_upload', task_id: error.task.task_id },
+                    () => {},
+                )
+            return { ok: false, error: error instanceof Error ? error.message : String(error), code: error?.code }
+        }
+    },
+
+    favoritesRequest(request: FavoriteRequest): Promise<FavoriteResponse> {
+        if (!socket?.connected) return Promise.resolve({ ok: false, error: 'Bridge 未连接，请连接后重试' })
+        return new Promise((resolve) => {
+            socket
+                .timeout(request.action === 'fileUrl' ? 35000 : 20000)
+                .emit('favoritesRequest', request, (error: Error, response: FavoriteResponse) => {
+                    if (error) resolve({ ok: false, error: 'Bridge 收藏请求超时，请确认 Bridge 已更新且连接正常' })
+                    else resolve(response || { ok: false, error: 'Bridge 返回了无效的收藏响应' })
+                })
+        })
+    },
     getLoginDevices(): any {
         return new Promise((resolve, reject) => {
             socket.emit('getLoginDevices', resolve)
@@ -1157,6 +1520,17 @@ const adapter: Adapter = {
         return new Promise((resolve, reject) => {
             socket.emit('getPrivateFileUrl', fileId, resolve)
         })
+    },
+    canSyncStickers: () => !!socket?.connected && remoteSupportsStickerSync,
+    setBridgeStickerSyncEnabled(enabled: boolean) {
+        syncStickerControllerConfig()
+        if (enabled && socket?.connected && remoteSupportsStickerSync) {
+            ensureStickerSyncController().scheduleSync(100)
+        }
+    },
+    async syncStickersNow() {
+        syncStickerControllerConfig()
+        return await ensureStickerSyncController().syncNow()
     },
 }
 

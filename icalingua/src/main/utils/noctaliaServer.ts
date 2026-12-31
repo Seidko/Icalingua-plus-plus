@@ -6,6 +6,8 @@ import { getConfig } from './configManager'
 import { tryToShowMainWindow } from './windowManager'
 import ui from './ui'
 import argv from './argv'
+import { canUseNotifyMode } from '../ipc/botAndStorage'
+import { getEffectiveNotificationMode, shouldIncludeUnreadRoom } from '../../utils/notificationMode'
 
 function getSocketPath(): string {
     if (argv.config) {
@@ -97,13 +99,7 @@ export function updateNoctaliaRooms(rooms: Room[]) {
     debouncedBroadcast()
 }
 
-export function updateNoctaliaRoom(room: Room) {
-    const idx = currentRooms.findIndex((r) => r.roomId === room.roomId)
-    if (idx >= 0) {
-        Object.assign(currentRooms[idx], room)
-    } else {
-        currentRooms.push(room)
-    }
+export function refreshNoctalia() {
     debouncedBroadcast()
 }
 
@@ -126,9 +122,17 @@ function handleCommand(line: string) {
 function broadcast() {
     if (clients.size === 0) return
 
-    const priority = getConfig().priority
+    const cfg = getConfig()
+    const mode = getEffectiveNotificationMode(cfg.notificationMode, canUseNotifyMode())
     const unreadRooms = currentRooms
-        .filter((r) => r.unreadCount > 0 && r.priority >= priority)
+        .filter((r) =>
+            shouldIncludeUnreadRoom(r, {
+                mode,
+                globalPriority: cfg.priority,
+                countAtAll: !cfg.disableAtAll,
+                includeAtInPriority: false,
+            }),
+        )
         .sort((a, b) => b.priority - a.priority || b.utime - a.utime)
         .map((r) => ({
             roomId: r.roomId,

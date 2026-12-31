@@ -231,7 +231,9 @@ type MilkyClientEvents = {
 
 export default class MilkyClient extends EventEmitter<MilkyClientEvents> {
     private client: MilkyClientType
-    private eventSource: RawEventSource
+    private eventSource?: RawEventSource
+    private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+    private disposed = false
     private _uin: number = 0
     private _nickname: string = ''
 
@@ -250,35 +252,71 @@ export default class MilkyClient extends EventEmitter<MilkyClientEvents> {
         return this._nickname
     }
 
-    async connect(): Promise<void> {
-        // 如果已有连接，先清理
+    setCachedNickname(nick: string) {
+        this._nickname = nick
+    }
+
+    private clearReconnectTimer() {
+        if (this.reconnectTimer) {
+            clearTimeout(this.reconnectTimer)
+            this.reconnectTimer = null
+        }
+    }
+
+    private async openEventSource(): Promise<void> {
+        this.clearReconnectTimer()
         if (this.eventSource) {
             this.eventSource.close()
+            this.eventSource = undefined
         }
-
-        this.client = createMilkyClient({
-            baseURL: this.url,
-            token: this.accessToken,
-            strict: false,
-        })
 
         // 直接使用 eventsource 包创建 SSE 连接
         // milky-tea 内部硬编码监听 "milky_event" 事件类型，但部分 milky 服务端
         // 可能使用默认的 "message" 类型，这里同时监听两者以确保兼容
         const { EventSource } = await import('eventsource')
+        if (this.disposed) return
+
         const eventUrl = new URL(this.url)
         if (!eventUrl.pathname.endsWith('/')) eventUrl.pathname += '/'
         eventUrl.pathname += 'event'
-        if (this.accessToken) eventUrl.searchParams.set('token', this.accessToken)
+        // 兼容仅校验 query 参数的旧版实现；新版本首选 Authorization Header，access_token 作兜底
+        if (this.accessToken) eventUrl.searchParams.set('access_token', this.accessToken)
 
-        this.eventSource = new EventSource(eventUrl.toString())
+        const eventSourceInit = this.accessToken
+            ? {
+                  fetch: (input: string | URL, init?: RequestInit) => {
+                      const headers = new Headers(init?.headers)
+                      headers.set('Authorization', `Bearer ${this.accessToken}`)
+                      return fetch(input, { ...init, headers })
+                  },
+              }
+            : undefined
 
-        this.eventSource.addEventListener('open', () => {
+        const source = new EventSource(eventUrl.toString(), eventSourceInit as any)
+        this.eventSource = source
+
+        source.addEventListener('open', () => {
             console.log('[MilkyClient] 事件源已连接')
         })
 
-        this.eventSource.addEventListener('error', (event: any) => {
-            console.error('[MilkyClient] 事件源错误', event.message || event)
+        source.addEventListener('error', (event: any) => {
+            const detail = event.code ? `HTTP ${event.code}: ${event.message || ''}` : event.message || event
+            console.error('[MilkyClient] 事件源错误', detail)
+            // eventsource 按 WHATWG 规范在收到非 200 响应后会永久进入 CLOSED，不会自动重连
+            if (
+                !this.disposed &&
+                source === this.eventSource &&
+                source.readyState === source.CLOSED &&
+                !this.reconnectTimer
+            ) {
+                this.reconnectTimer = setTimeout(() => {
+                    this.reconnectTimer = null
+                    if (this.disposed) return
+                    void this.openEventSource().catch((err) => {
+                        console.error('[MilkyClient] 重连事件源失败', err)
+                    })
+                }, 5000)
+            }
         })
 
         // SSE 事件处理
@@ -292,13 +330,30 @@ export default class MilkyClient extends EventEmitter<MilkyClientEvents> {
         }
 
         // 兼容不同版本的 milky 服务端：同时监听 "message" 和 "milky_event"
-        this.eventSource.addEventListener('message', handleEvent)
-        this.eventSource.addEventListener('milky_event', handleEvent as any)
+        source.addEventListener('message', handleEvent)
+        source.addEventListener('milky_event', handleEvent as any)
+    }
 
-        // 获取登录信息
+    async connect(): Promise<void> {
+        this.disposed = false
+        this.clearReconnectTimer()
+        if (this.eventSource) {
+            this.eventSource.close()
+            this.eventSource = undefined
+        }
+
+        this.client = createMilkyClient({
+            baseURL: this.url,
+            token: this.accessToken,
+            strict: false,
+        })
+
+        // 先获取登录信息，避免鉴权/网络失败时泄漏挂起的 SSE 连接或重连定时器
         const loginInfo = await this.getLoginInfo()
         this._uin = loginInfo.uin
         this._nickname = loginInfo.nickname
+
+        await this.openEventSource()
     }
 
     // ============ 事件分发 ============
@@ -433,6 +488,18 @@ export default class MilkyClient extends EventEmitter<MilkyClientEvents> {
         }>
     }
 
+    async setNickname(newNickname: string) {
+        return this.client.fetch('set_nickname' as any, { new_nickname: newNickname } as any)
+    }
+
+    async setBio(newBio: string) {
+        return this.client.fetch('set_bio' as any, { new_bio: newBio } as any)
+    }
+
+    async setAvatar(uri: string) {
+        return this.client.fetch('set_avatar' as any, { uri } as any)
+    }
+
     async sendPrivateMessage(userId: number, message: OutgoingSegment[]) {
         return this.client.fetch('send_private_message', { user_id: Math.abs(userId), message }) as Promise<{
             message_seq: number
@@ -502,6 +569,38 @@ export default class MilkyClient extends EventEmitter<MilkyClientEvents> {
             user_id: Math.abs(userId),
             card,
         })
+    }
+
+    async setGroupMemberAdmin(groupId: number, userId: number, isSet: boolean) {
+        return this.client.fetch(
+            'set_group_member_admin' as any,
+            {
+                group_id: Math.abs(groupId),
+                user_id: Math.abs(userId),
+                is_set: isSet,
+            } as any,
+        )
+    }
+
+    async setGroupMemberSpecialTitle(groupId: number, userId: number, specialTitle: string) {
+        return this.client.fetch(
+            'set_group_member_special_title' as any,
+            {
+                group_id: Math.abs(groupId),
+                user_id: Math.abs(userId),
+                special_title: specialTitle,
+            } as any,
+        )
+    }
+
+    async setGroupName(groupId: number, newGroupName: string) {
+        return this.client.fetch(
+            'set_group_name' as any,
+            {
+                group_id: Math.abs(groupId),
+                new_group_name: newGroupName,
+            } as any,
+        )
     }
 
     async setGroupMemberMute(groupId: number, userId: number, duration: number) {
@@ -738,6 +837,30 @@ export default class MilkyClient extends EventEmitter<MilkyClientEvents> {
         })
     }
 
+    // ============ 群精华消息 API ============
+
+    async setGroupEssenceMessage(groupId: number, messageSeq: number, isSet: boolean) {
+        return this.client.fetch(
+            'set_group_essence_message' as any,
+            {
+                group_id: Math.abs(groupId),
+                message_seq: messageSeq,
+                is_set: isSet,
+            } as any,
+        )
+    }
+
+    async getGroupEssenceMessages(groupId: number, pageIndex = 0, pageSize = 20) {
+        return this.client.fetch(
+            'get_group_essence_messages' as any,
+            {
+                group_id: Math.abs(groupId),
+                page_index: pageIndex,
+                page_size: pageSize,
+            } as any,
+        )
+    }
+
     // ============ 收藏表情 API ============
 
     async getCustomFaceUrlList() {
@@ -745,6 +868,9 @@ export default class MilkyClient extends EventEmitter<MilkyClientEvents> {
     }
 
     dispose() {
+        this.disposed = true
+        this.clearReconnectTimer()
         this.eventSource?.close()
+        this.eventSource = undefined
     }
 }

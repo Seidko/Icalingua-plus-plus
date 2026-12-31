@@ -1,11 +1,18 @@
+import { registerMarketEmoticonIpc } from './marketEmoticons'
+import { registerFavoriteMediaIpc } from './favoriteMedia'
+import { registerFlashTransferIpc } from './flashTransfer'
 import Adapter, { CookiesDomain } from '@icalingua/types/Adapter'
 import AtCacheItem from '@icalingua/types/AtCacheElem'
 import Cookies from '@icalingua/types/cookies'
 import GroupOfFriend from '@icalingua/types/GroupOfFriend'
 import IgnoreChatInfo from '@icalingua/types/IgnoreChatInfo'
 import LoginForm from '@icalingua/types/LoginForm'
-import MessagePageOptions from '@icalingua/types/MessagePage'
+import type { MessageReactionRequest } from '@icalingua/types/Message'
+import MessagePageOptions, { MessagePagination, MessageSearchPagination } from '@icalingua/types/MessagePage'
 import SearchableFriend from '@icalingua/types/SearchableFriend'
+import type { StickerSearchPage } from '@icalingua/types/StickerSearch'
+import { safeFavoriteUrl as safeImageUrl } from '../../utils/favoriteImageLink'
+import { FavoriteRequest, FavoriteResponse } from '@icalingua/types/Favorites'
 import { ipcMain, screen, shell } from 'electron'
 import getCharCount from '../../utils/getCharCount'
 import getWinUrl from '../../utils/getWinUrl'
@@ -23,18 +30,34 @@ import { spacingSendMessage } from '../../utils/panguSpacing'
 import silkEncode from '../utils/silkEncode'
 import fs from 'fs'
 import path from 'path'
+import axios from 'axios'
 import ui from '../utils/ui'
-import { openChatWindow, isRoomInChatWindow, focusChatWindow } from '../utils/windowManager'
+import {
+    openChatWindow,
+    isRoomInChatWindow,
+    focusChatWindow,
+    recordWindowActivityByWebContents,
+} from '../utils/windowManager'
 import removeGroupNameEmotes from '../../utils/removeGroupNameEmotes'
 import { loadForwardMessages } from '../utils/forwardMessages'
 import type { ForwardResId } from '../utils/forwardMessages'
+import { safeFavoriteUrl } from '../../utils/favoriteImageLink'
 
 let adapter: Adapter
+let fileUploadQueue: Promise<void> = Promise.resolve()
 if (getConfig().adapter === 'oicq') adapter = oicqAdapter
 else if (getConfig().adapter === 'socketIo') adapter = socketIoAdapter
 else if (getConfig().adapter === 'readOnly') adapter = readOnlyAdapter
 
 export const {
+    canUseFlashTransfer,
+    canSyncStickers,
+    setBridgeStickerSyncEnabled,
+    syncStickersNow,
+    canUseNotifyMode,
+    canSyncNotificationSettings,
+    setRoomNotifyMode,
+    syncNotificationSettings,
     sendMessage,
     createBot,
     getMsgNewURL,
@@ -68,6 +91,7 @@ export const {
     ignoreChat,
     removeChat,
     deleteMessage,
+    removeMessages,
     hideMessage,
     revealMessage,
     renewMessage,
@@ -86,6 +110,20 @@ export const {
     sendButtonCallback,
     getPrivateFileUrl,
 } = adapter
+
+export const triggerSyncNotificationSettings = async () => {
+    const res = await syncNotificationSettings()
+    if (res?.ok) {
+        ui.message(`已同步 QQ 通知设置（更新 ${res.syncedGroups ?? 0} 个群聊）`)
+    } else {
+        ui.notifyError({
+            title: '同步 QQ 通知设置失败',
+            message: res?.error || '同步 QQ 通知设置失败',
+        })
+    }
+    return res
+}
+
 export const fetchLatestHistory = (roomId: number) => {
     let buffer: Buffer
     let uid = roomId
@@ -100,6 +138,88 @@ export const getCookies = async (domain: CookiesDomain): Promise<Cookies> => {
     const strCookies = await adapter.getCookies(domain)
     // 好家伙，原先那依托竟然也是我自己写的
     return Object.fromEntries(strCookies.split('; ').map((pair) => pair.replace(/;$/, '').split('=')))
+}
+
+type GuaranteeResponse = {
+    ErrorCode?: number | string
+    ErrorInfo?: string
+    str_url?: string
+}
+
+const guaranteeApiUrl = 'https://accounts.qq.com/safe/verify/proxy/domain/oidb.tim.qq.com/v3/oidbinterface/oidb_0xc9e_8'
+const guaranteeApiHeaders = {
+    'Qname-Service': '1104449:131072',
+    'Qname-Space': 'Production',
+    'Content-Type': 'application/json',
+}
+
+const decodeGuaranteeValue = (value: string) => {
+    try {
+        return decodeURIComponent(value)
+    } catch {
+        return value
+    }
+}
+
+const getGuaranteeLoginInfo = (verifyUrl: string, fallbackUin?: string | number) => {
+    if (typeof verifyUrl !== 'string' || !verifyUrl) throw new Error('验证地址无效')
+
+    let parsedUrl: URL
+    try {
+        parsedUrl = new URL(verifyUrl.replace(/&amp;/g, '&'))
+    } catch {
+        throw new Error('验证地址无效')
+    }
+
+    const sig = decodeGuaranteeValue(parsedUrl.searchParams.get('sig') || parsedUrl.searchParams.get('login_sig') || '')
+    const uin = parsedUrl.searchParams.get('uin') || (fallbackUin == null ? '' : String(fallbackUin))
+    if (!sig) throw new Error('验证地址缺少登录签名')
+    if (!uin) throw new Error('验证地址缺少账号')
+    return { sig, uin }
+}
+
+const getGuaranteeQrUrl = (strUrl: string, uin: string) => {
+    const trimmedStrUrl = strUrl.trim()
+    if (/^https?:\/\//i.test(trimmedStrUrl)) return trimmedStrUrl
+
+    const decodedStrUrl = decodeGuaranteeValue(trimmedStrUrl)
+    if (/^https?:\/\//i.test(decodedStrUrl)) return decodedStrUrl
+
+    const params = new URLSearchParams({
+        _wv: '3',
+        _wwv: '1',
+        str_url: decodedStrUrl,
+        envfrom: 'double-check',
+        verify_id: 'undefined',
+        verify_scene: 'undefined',
+        uin,
+    })
+    return `https://accounts.qq.com/safe/scanresult?${params.toString()}`
+}
+
+const createGuaranteeQrCode = async (verifyUrl: string, fallbackUin?: string | number) => {
+    const { sig, uin } = getGuaranteeLoginInfo(verifyUrl, fallbackUin)
+    const response = await axios.post<GuaranteeResponse>(
+        `${guaranteeApiUrl}?uid=${encodeURIComponent(uin)}&getqrcode=1&sdkappid=39998&actype=2`,
+        {
+            str_dev_auth_token: sig,
+            uint32_flag: 1,
+        },
+        {
+            headers: guaranteeApiHeaders,
+            timeout: 10000,
+        },
+    )
+    const data = response.data || {}
+    const errorCodeValue = Number(data.ErrorCode ?? 0)
+    const errorCode = Number.isFinite(errorCodeValue) ? errorCodeValue : -1
+    if (errorCode !== 0) throw new Error(data.ErrorInfo || `CreateGuarantee 请求失败 (${data.ErrorCode})`)
+
+    const rawStrUrl = String(data.str_url || '').trim()
+    if (!rawStrUrl) throw new Error('CreateGuarantee 未返回二维码地址')
+    const qrUrl = getGuaranteeQrUrl(rawStrUrl, uin)
+    if (!qrUrl) throw new Error('CreateGuarantee 未返回二维码地址')
+    return { qrUrl }
 }
 
 ipcMain.handle('getDisabledFeatures', () => getDisabledFeatures())
@@ -146,24 +266,8 @@ ipcMain.on('randomDevice', (event, username: number) => {
     randomDevice(username)
 })
 ipcMain.on('submitSmsCode', (event, smsCode: string) => submitSmsCode(smsCode))
-ipcMain.on('QRCodeVerify', (event, url: string) => {
-    const veriWin = newIcalinguaWindow({
-        height: 500,
-        width: 500,
-        webPreferences: {},
-    })
-    veriWin.on('closed', () => {
-        reLogin()
-    })
-    veriWin.webContents.on('did-finish-load', function () {
-        veriWin.webContents.executeJavaScript(
-            'console.log=(a)=>{' +
-                'if(typeof a === "string"&&' +
-                'a.includes("手Q扫码验证[新设备] - 验证成功页[兼容老版本] - 点击「前往登录QQ」"))' +
-                'window.close()}',
-        )
-    })
-    veriWin.loadURL(url.replace('safe/verify', 'safe/qrcode'))
+ipcMain.handle('createQRCodeVerify', async (_, verifyUrl: string, uin?: string | number) => {
+    return await createGuaranteeQrCode(verifyUrl, uin)
 })
 ipcMain.handle('getFriendsAndGroups', async () => {
     const groups = await getGroups()
@@ -178,8 +282,28 @@ ipcMain.handle('getFriendsAndGroups', async () => {
     }
     return { groups, friends, friendsFallback }
 })
-ipcMain.on('sendMessage', async (_, data) => {
+ipcMain.on('sendMessage', async (event, data) => {
+    recordWindowActivityByWebContents(event.sender)
+    const isOrdinaryFileUpload = Boolean(
+        data.file && (!data.file.type || (!data.file.type.includes('image') && !data.file.type.startsWith('audio'))),
+    )
+
+    if (isOrdinaryFileUpload) {
+        // 普通文件（含视频）按添加顺序串行上传，且不消耗 @ 缓存或对文件名做空格改写。
+        data.at = []
+        fileUploadQueue = fileUploadQueue.then(async () => {
+            try {
+                await sendMessage(data)
+            } catch (e) {
+                console.error(e)
+                errorHandler(e, true)
+            }
+        })
+        return
+    }
+
     data.at = atCache.get()
+    atCache.clear()
     if (getConfig().usePanguJsSend) {
         data.content = spacingSendMessage(data.content, data.at)
     }
@@ -212,18 +336,23 @@ ipcMain.on('sendMessage', async (_, data) => {
         }
     }
     sendMessage(data)
-    atCache.clear()
 })
 ipcMain.on('deleteMessage', (_, roomId: number, messageId: string) => deleteMessage(roomId, messageId))
+ipcMain.handle('removeMessages', async (_, roomId: number, messageIds: (string | number)[]) => {
+    return removeMessages(roomId, messageIds)
+})
 ipcMain.on('hideMessage', (_, roomId: number, messageId: string) => hideMessage(roomId, messageId))
 ipcMain.handle('fetchMessage', (_, { roomId, options }: { roomId: number; options: MessagePageOptions }) => {
     !options?.before && !options?.after && getConfig().fetchHistoryOnChatOpen && fetchLatestHistory(roomId)
     return adapter.fetchMessages(roomId, options || {})
 })
+export const fetchImageMessages = (roomId: number, pagination: MessagePagination, endTime?: number) =>
+    adapter.fetchImageMessages(roomId, pagination, endTime)
+
 ipcMain.handle(
     'fetchImageMessages',
-    (_, { roomId, offset, endTime }: { roomId: number; offset: number; endTime?: number }) => {
-        return adapter.fetchImageMessages(roomId, offset, endTime)
+    (_, { roomId, pagination, endTime }: { roomId: number; pagination: MessagePagination; endTime?: number }) => {
+        return fetchImageMessages(roomId, pagination, endTime)
     },
 )
 ipcMain.handle(
@@ -240,8 +369,16 @@ ipcMain.handle(
 )
 ipcMain.handle(
     'fetchMessagesBySender',
-    async (_, { roomId, senderId, offset }: { roomId: number; senderId: number; offset: number }) => {
-        const messages = await adapter.fetchMessagesBySender(roomId, senderId, offset)
+    async (
+        _,
+        {
+            roomId,
+            senderId,
+            pagination,
+            snapshotTime,
+        }: { roomId: number; senderId: number; pagination: MessagePagination; snapshotTime?: number },
+    ) => {
+        const messages = await adapter.fetchMessagesBySender(roomId, senderId, pagination, snapshotTime)
         if (roomId === 0) {
             // 所有群模式：为每条消息附加群头像和群名
             for (const msg of messages) {
@@ -269,13 +406,20 @@ ipcMain.handle(
         {
             roomId,
             keyword,
-            offset,
+            pagination,
             senderId,
             startTime,
             endTime,
-        }: { roomId: number; keyword: string; offset: number; senderId?: number; startTime?: number; endTime?: number },
+        }: {
+            roomId: number
+            keyword: string
+            pagination: MessageSearchPagination
+            senderId?: number
+            startTime?: number
+            endTime?: number
+        },
     ) => {
-        const messages = await adapter.searchMessages(roomId, keyword, offset, senderId, startTime, endTime)
+        const messages = await adapter.searchMessages(roomId, keyword, pagination, senderId, startTime, endTime)
         if (roomId === 0) {
             const roomIds = Array.from(
                 new Set(
@@ -343,6 +487,28 @@ ipcMain.on('updateChatGroup', (_, name: string, chatGroup: ChatGroup) => adapter
 ipcMain.on('updateMessage', (_, roomId: number, messageId: string, message: object) =>
     adapter.updateMessage(roomId, messageId, message),
 )
+export const canSearchEmoticons = () => adapter.canSearchEmoticons()
+
+ipcMain.handle('SearchEmoticons', async (_, keyword: string, cursor = ''): Promise<StickerSearchPage> => {
+    if (!canSearchEmoticons()) throw new Error('当前适配器不支持表情搜索')
+    const page = await adapter.searchEmoticons(keyword, cursor)
+    return {
+        nextCursor: page.nextCursor,
+        items: page.items.flatMap(({ url, thumbnail }) => {
+            const preview = safeImageUrl(thumbnail)
+            const original = safeImageUrl(url) || preview
+            return original ? [{ url: original, thumbnail: preview || original }] : []
+        }),
+    }
+})
+
+export const canSetMessageReaction = () => adapter.canSetMessageReaction()
+
+ipcMain.handle('CanSetMessageReaction', canSetMessageReaction)
+ipcMain.handle('SetMessageReaction', (_, request: MessageReactionRequest) => {
+    if (!canSetMessageReaction()) throw new Error('当前适配器不支持表情回应')
+    return adapter.setMessageReaction(request)
+})
 ipcMain.on('sendGroupPoke', (_, gin, uin) => adapter.sendGroupPoke(gin, uin))
 ipcMain.on('addRoom', (_, room) => adapter.addRoom(room))
 ipcMain.on('addChatGroup', (_, chatGroup) => adapter.addChatGroup(chatGroup))
@@ -408,13 +574,54 @@ ipcMain.handle('getAccount', () => {
         ...adapterAccount,
     }
 })
+ipcMain.handle('getUserProfile', (_, uin: number) => adapter.getUserProfile(uin))
+ipcMain.handle('getSelfProfile', () => adapter.getSelfProfile())
+ipcMain.handle('setSelfNickname', (_, nickname: string) => adapter.setSelfNickname(nickname))
+ipcMain.handle('setSelfSignature', (_, signature: string) => adapter.setSelfSignature(signature))
+ipcMain.handle('setSelfAvatar', (_, file: Uint8Array | string) =>
+    adapter.setSelfAvatar(typeof file === 'string' ? file : Buffer.from(file)),
+)
+ipcMain.handle('setGroupCard', (_, group: number, member: number, card: string) =>
+    adapter.setGroupCard(group, member, card),
+)
+ipcMain.handle('setGroupAdmin', (_, group: number, member: number, enable: boolean) =>
+    adapter.setGroupAdmin(group, member, enable),
+)
+ipcMain.handle('setGroupSpecialTitle', (_, group: number, member: number, title: string, duration?: number) =>
+    adapter.setGroupSpecialTitle(group, member, title, duration),
+)
+ipcMain.handle('setGroupName', (_, group: number, name: string) => adapter.setGroupName(group, name))
+ipcMain.handle(
+    'setGroupEssence',
+    (_, group: number, messageId: string, isSet: boolean, seq?: number, random?: number) =>
+        adapter.setGroupEssence(group, messageId, isSet, seq, random),
+)
+ipcMain.handle('getGroupEssenceMessages', (_, group: number, pageIndex?: number, pageSize?: number) =>
+    adapter.getGroupEssenceMessages(group, pageIndex, pageSize),
+)
+ipcMain.handle('getGroupHonorInfo', (_, group: number, type?: string) => adapter.getGroupHonorInfo(group, type))
+
 ipcMain.handle('getFriend', (_, uin: number) => adapter.getFriend(uin))
 ipcMain.handle('getGroup', (_, gin: number) => adapter.getGroup(gin))
 ipcMain.handle('getGroupMembers', (_, gin: number) => adapter.getGroupMembers(gin))
 ipcMain.handle('getGroups', () => adapter.getGroups())
+ipcMain.handle('canMigrateLegacyAtMessages', () => adapter.canMigrateLegacyAtMessages())
 ipcMain.handle('pushAtCache', (_, at: AtCacheItem) => atCache.push(at))
+ipcMain.handle('migrateLegacyAtMessages', async () => {
+    if (!adapter.canMigrateLegacyAtMessages()) throw new Error('当前存储不支持迁移旧版 @ 消息')
+    await adapter.migrateLegacyAtMessages()
+})
 ipcMain.on('ignoreChat', (_, data: IgnoreChatInfo) => adapter.ignoreChat(data))
 ipcMain.on('requestOnlineData', adapter.sendOnlineData)
+ipcMain.on('OpenFavoriteLink', (_, value: string) => {
+    const url = safeFavoriteUrl(value)
+    if (url) shell.openExternal(url)
+})
+
+ipcMain.handle('FavoritesRequest', async (_, request: FavoriteRequest): Promise<FavoriteResponse> => {
+    return adapter.favoritesRequest(request)
+})
+
 ipcMain.handle('getLoginDevices', async () => await adapter.getLoginDevices())
 ipcMain.on('deleteLoginDevice', async (_, flag) => await adapter.deleteLoginDevice(flag))
 
@@ -453,3 +660,7 @@ ipcMain.handle('getRoomInfo', async (_, roomId: number) => {
 ipcMain.on('clearChatWindowUnread', async (_, roomId: number) => {
     await clearRoomUnread(roomId)
 })
+
+registerFlashTransferIpc(adapter)
+registerFavoriteMediaIpc(adapter)
+registerMarketEmoticonIpc(adapter)

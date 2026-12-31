@@ -2,21 +2,48 @@ import IgnoreChatInfo from '@icalingua/types/IgnoreChatInfo'
 import Message from '@icalingua/types/Message'
 import Room from '@icalingua/types/Room'
 import ChatGroup from '@icalingua/types/ChatGroup'
-import MessagePageOptions, { MessageCursor } from '@icalingua/types/MessagePage'
-import StorageProvider from '@icalingua/types/StorageProvider'
 import DatabaseUpgradeProgress from '@icalingua/types/DatabaseUpgradeProgress'
+import MessagePageOptions, {
+    MessageCursor,
+    MessagePageCursor,
+    MessagePagination,
+    MessageSearchPagination,
+} from '@icalingua/types/MessagePage'
+import StorageProvider from '@icalingua/types/StorageProvider'
 import { Db, MongoClient } from 'mongodb'
-import { normalizeSearchText } from './MessageSearchIndex'
-import { messageIdTime, messageIdsEquivalent } from './MessageId'
 import {
     legacyAtMetadataName,
-    legacyAtMigrationVersion,
     legacyAtSearchKeyword,
+    legacyAtMigrationVersion,
     runLegacyAtMigration,
     tryMigrateLegacyAtMessage,
 } from './LegacyAtMigration'
+import { compareSearchIdsAsStrings, compareSearchPositions, normalizeSearchText } from './MessageSearchIndex'
+import {
+    decodeMessageId,
+    getExactEquivalentMessageIdCandidates,
+    messageIdTime,
+    messageIdsEquivalent,
+    PRIVATE_MESSAGE_DEDUP_MAX_TIME_DRIFT_SEC,
+} from './MessageId'
 
 const mongoSearchReadConcurrency = 8
+const newestMessageSort = { time: -1, _id: -1 } as const
+
+const compareMongoSearchIds = (left: Message['_id'], right: Message['_id']): number => {
+    if (typeof left !== typeof right) return typeof left === 'number' ? -1 : 1
+    if (typeof left === 'number' && typeof right === 'number') return left - right
+    return compareSearchIdsAsStrings(left, right)
+}
+
+const mongoMessagePageBefore = (roomId: number, before?: MessagePageCursor, includeUndated = false) => {
+    if (!before) return {}
+    const compareId = roomId < before.roomId ? '$lte' : '$lt'
+    const sameTime = [{ time: before.time, _id: { [compareId]: before.id } }]
+    // MongoDB orders numbers before strings, but range predicates only compare matching BSON types.
+    if (typeof before.id === 'string') sameTime.push({ time: before.time, _id: { $type: 'number' } })
+    return { $or: [{ time: { $lt: before.time } }, ...sameTime, ...(includeUndated ? [{ time: null }] : [])] }
+}
 
 const mapWithConcurrency = async <T, R>(
     values: T[],
@@ -43,7 +70,6 @@ export default class MongoStorageProvider implements StorageProvider {
     mdb: Db
     private mongoClient: MongoClient
     onUpgradeProgress?: (progress: DatabaseUpgradeProgress) => void
-    private legacyAtMigrationStarted = false
     private legacyAtMigrationPromise: Promise<void> | null = null
     private closed = false
 
@@ -101,7 +127,6 @@ export default class MongoStorageProvider implements StorageProvider {
             background: true,
             unique: true,
         })
-        this.scheduleLegacyAtMigration()
     }
 
     private async repairRoomAtMessageIds(rooms: Room[]): Promise<void> {
@@ -164,6 +189,59 @@ export default class MongoStorageProvider implements StorageProvider {
 
     async replaceMessage(roomId: number, messageId: string | number, message: Message): Promise<any> {
         return await this.updateMessage(roomId, messageId, message)
+    }
+
+    async removeMessages(roomId: number, messageIds: (string | number)[]): Promise<string[]> {
+        const rawIds = Array.from(
+            new Set((messageIds || []).filter((id) => id !== undefined && id !== null && String(id) !== '')),
+        )
+        if (!rawIds.length) return []
+        const idStrings = Array.from(new Set(rawIds.map((id) => String(id))))
+        const candidateKeys: (string | number)[] = [...rawIds]
+        for (const str of idStrings) {
+            if (!candidateKeys.includes(str)) candidateKeys.push(str)
+            const num = Number(str)
+            if (Number.isSafeInteger(num) && String(num) === str && !candidateKeys.includes(num)) {
+                candidateKeys.push(num)
+            }
+        }
+        try {
+            const collection = this.mdb.collection<any>('msg' + roomId)
+            const matchedDocs = new Map<string, string | number>()
+            const directDocs = await collection
+                .find({ _id: { $in: candidateKeys } }, { projection: { _id: 1 } })
+                .toArray()
+            for (const doc of directDocs) {
+                matchedDocs.set(String(doc._id), doc._id)
+            }
+            const unresolved = idStrings.filter((id) => !matchedDocs.has(id))
+            if (unresolved.length) {
+                const timeWindows = new Set<number>()
+                for (const id of unresolved) {
+                    const idTime = messageIdTime(id)
+                    if (idTime) timeWindows.add(idTime)
+                }
+                if (timeWindows.size > 0) {
+                    const orRanges = Array.from(timeWindows).map((idTime) => ({
+                        time: { $gte: (idTime - 5) * 1000, $lte: (idTime + 5) * 1000 },
+                    }))
+                    const candidates = await collection.find({ $or: orRanges }, { projection: { _id: 1 } }).toArray()
+                    for (const doc of candidates) {
+                        const docId = String(doc._id)
+                        if (matchedDocs.has(docId)) continue
+                        if (unresolved.some((targetId) => messageIdsEquivalent(docId, targetId))) {
+                            matchedDocs.set(docId, doc._id)
+                        }
+                    }
+                }
+            }
+            if (!matchedDocs.size) return []
+            const rawIdsToDelete = Array.from(matchedDocs.values())
+            await collection.deleteMany({ _id: { $in: rawIdsToDelete } })
+            return Array.from(matchedDocs.keys())
+        } catch (error) {
+            return []
+        }
     }
 
     private compareMessageOrder(left: Message, right: Message): number {
@@ -292,17 +370,43 @@ export default class MongoStorageProvider implements StorageProvider {
     /** 按发送者查询消息记录。
      * @param roomId 房间 ID，为 0 时查询所有群（roomId < 0）
      * @param senderId 发送者 ID（字符串）
+     * @param snapshotTime 可选，只返回此时间及之前的消息
      */
-    async fetchMessagesBySender(roomId: number, senderId: string, skip: number, limit: number): Promise<Message[]> {
+    async fetchMessagesBySender(
+        roomId: number,
+        senderId: string,
+        pagination: MessagePagination,
+        limit: number,
+        snapshotTime?: number,
+    ): Promise<Message[]> {
+        const before = typeof pagination === 'number' ? undefined : pagination
+        const skip =
+            typeof pagination === 'number' && Number.isFinite(pagination) ? Math.max(0, Math.trunc(pagination)) : 0
+        const normalizedLimit = Number.isFinite(limit) ? Math.max(0, Math.trunc(limit)) : 0
+        const normalizedSnapshotTime = Number.isFinite(snapshotTime) ? Math.trunc(snapshotTime) : undefined
+        if (!normalizedLimit) return []
+
         try {
+            const senderQuery: Record<string, any> = { senderId: Number(senderId) }
+            if (normalizedSnapshotTime !== undefined) senderQuery.time = { $lte: normalizedSnapshotTime }
+            const roomQuery = (rid: number) => ({
+                ...senderQuery,
+                ...mongoMessagePageBefore(rid, before, normalizedSnapshotTime === undefined),
+            })
             if (roomId === 0) {
-                // 所有群模式：遍历所有群集合
+                // 所有群模式：每个群只读取当前全局分页所需的前置结果，避免拉取该发送者的全部历史
                 const rooms = await this.getAllRooms()
                 const groupRooms = rooms.filter((r) => r.roomId < 0)
+                const roomLimit = skip + normalizedLimit
+                if (!Number.isSafeInteger(roomLimit)) return []
                 const roomMessages = await mapWithConcurrency(groupRooms, mongoSearchReadConcurrency, async (room) => {
                     const msgs = await this.mdb
                         .collection<any>('msg' + room.roomId)
-                        .find({ senderId: Number(senderId) })
+                        .find(roomQuery(room.roomId), {
+                            collation: { locale: 'simple' },
+                            sort: newestMessageSort,
+                            limit: roomLimit,
+                        })
                         .toArray()
                     for (const msg of msgs) {
                         msg.roomId = room.roomId
@@ -310,19 +414,17 @@ export default class MongoStorageProvider implements StorageProvider {
                     return msgs as Message[]
                 })
                 const allMessages = roomMessages.flat()
-                allMessages.sort((a, b) => b.time - a.time)
-                return allMessages.slice(skip, skip + limit).reverse()
+                allMessages.sort((left, right) => compareSearchPositions(right, left, compareMongoSearchIds))
+                return allMessages.slice(skip, roomLimit).reverse()
             } else {
                 const arr = await this.mdb
                     .collection<any>('msg' + roomId)
-                    .find(
-                        { senderId: Number(senderId) },
-                        {
-                            sort: [['time', -1]],
-                            skip,
-                            limit,
-                        },
-                    )
+                    .find(roomQuery(roomId), {
+                        collation: { locale: 'simple' },
+                        sort: newestMessageSort,
+                        skip,
+                        limit: normalizedLimit,
+                    })
                     .toArray()
                 return arr.reverse()
             }
@@ -338,7 +440,7 @@ export default class MongoStorageProvider implements StorageProvider {
     async searchMessages(
         roomId: number,
         keyword: string,
-        skip: number,
+        pagination: MessageSearchPagination,
         limit: number,
         senderId?: string,
         startTime?: number,
@@ -347,6 +449,9 @@ export default class MongoStorageProvider implements StorageProvider {
         try {
             const normalized = normalizeSearchText(keyword)
             const escapedKeyword = keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+            const before = typeof pagination === 'number' ? undefined : pagination
+            const skip = typeof pagination === 'number' ? pagination : 0
+            const includeUndated = startTime === undefined && endTime === undefined
             const query = {
                 ...(normalized ? { content: { $regex: escapedKeyword, $options: 'i' } } : {}),
                 ...(senderId === undefined ? {} : { senderId: Number(senderId) }),
@@ -362,11 +467,15 @@ export default class MongoStorageProvider implements StorageProvider {
             if (roomId !== 0) {
                 return await this.mdb
                     .collection<any>('msg' + roomId)
-                    .find(query, {
-                        sort: [['time', -1]],
-                        skip,
-                        limit,
-                    })
+                    .find(
+                        { ...query, ...mongoMessagePageBefore(roomId, before, includeUndated) },
+                        {
+                            collation: { locale: 'simple' },
+                            sort: newestMessageSort,
+                            skip,
+                            limit,
+                        },
+                    )
                     .toArray()
             }
 
@@ -375,25 +484,37 @@ export default class MongoStorageProvider implements StorageProvider {
             const results = await mapWithConcurrency(rooms, mongoSearchReadConcurrency, async (room) => {
                 const messages = await this.mdb
                     .collection<any>('msg' + room.roomId)
-                    .find(query, {
-                        sort: [['time', -1]],
-                        limit: perRoomLimit,
-                    })
+                    .find(
+                        { ...query, ...mongoMessagePageBefore(room.roomId, before, includeUndated) },
+                        {
+                            collation: { locale: 'simple' },
+                            sort: newestMessageSort,
+                            limit: perRoomLimit,
+                        },
+                    )
                     .toArray()
                 return messages.map((message) => ({ ...message, roomId: room.roomId })) as Message[]
             })
             return results
                 .flat()
-                .sort((a, b) => (b.time || 0) - (a.time || 0))
+                .sort((left, right) => compareSearchPositions(right, left, compareMongoSearchIds))
                 .slice(skip, skip + limit)
         } catch (e) {
             return []
         }
     }
 
-    async fetchImageMessages(roomId: number, skip: number, limit: number, endTime?: number): Promise<Message[]> {
+    async fetchImageMessages(
+        roomId: number,
+        pagination: MessagePagination,
+        limit: number,
+        endTime?: number,
+    ): Promise<Message[]> {
+        const before = typeof pagination === 'number' ? undefined : pagination
+        const skip = typeof pagination === 'number' ? pagination : 0
         const query: any = {
             'files.type': { $regex: /^image\// },
+            ...mongoMessagePageBefore(roomId, before, !endTime),
         }
         if (endTime) {
             query.time = { $lte: endTime }
@@ -401,7 +522,8 @@ export default class MongoStorageProvider implements StorageProvider {
         const arr = await this.mdb
             .collection<any>('msg' + roomId)
             .find(query, {
-                sort: [['time', -1]],
+                collation: { locale: 'simple' },
+                sort: newestMessageSort,
                 skip,
                 limit,
             })
@@ -449,14 +571,34 @@ export default class MongoStorageProvider implements StorageProvider {
         const exactMessage = await collection.findOne(this.messageIdQuery(messageId))
         if (exactMessage) return exactMessage
 
+        const decoded = decodeMessageId(messageId)
+        if (!decoded) return null
+
+        const exactCandidates = getExactEquivalentMessageIdCandidates(messageId)
+        if (exactCandidates.length) {
+            const candidateMessage = await collection.findOne({ _id: { $in: exactCandidates } })
+            if (candidateMessage) return candidateMessage
+        }
+
         const time = messageIdTime(messageId)
-        if (time === null) return null
-        const targetTime = time * 1000
-        const candidates = await collection
-            .find({ time: { $gte: targetTime - 2000, $lte: targetTime + 2000 } })
-            .sort({ time: 1 })
+        if (time !== null) {
+            const targetTime = time * 1000
+            const windowMs = PRIVATE_MESSAGE_DEDUP_MAX_TIME_DRIFT_SEC * 1000
+            const candidates = await collection
+                .find({ time: { $gte: targetTime - windowMs, $lte: targetTime + windowMs } })
+                .sort({ time: 1 })
+                .toArray()
+            return candidates.find((candidate) => messageIdsEquivalent(candidate._id, messageId)) || null
+        }
+
+        // 仅在缺失时间戳提示（time === 0）时有界扫描最近消息，避免全集合 skip 翻页
+        const rows = await collection
+            .find({}, { projection: { _id: 1 }, collation: { locale: 'simple' }, sort: newestMessageSort })
+            .limit(2000)
             .toArray()
-        return candidates.find((candidate) => messageIdsEquivalent(candidate._id, messageId)) || null
+        const matched = rows.find((row) => messageIdsEquivalent(row._id, messageId))
+        if (!matched) return null
+        return (await collection.findOne(this.messageIdQuery(matched._id))) || null
     }
 
     getMessage(roomId: number, messageId: string): Promise<Message> {
@@ -503,7 +645,6 @@ export default class MongoStorageProvider implements StorageProvider {
             writeError = error
             result = (error as any)?.result
         }
-        const insertedMessages = Object.keys(result?.upsertedIds || {}).map((index) => messagesToInsert[Number(index)])
         return writeError || result
     }
 
@@ -609,19 +750,21 @@ export default class MongoStorageProvider implements StorageProvider {
         return true
     }
 
-    private scheduleLegacyAtMigration(): void {
-        if (!this.mdb || this.closed || this.legacyAtMigrationStarted) return
-        this.legacyAtMigrationStarted = true
-        this.legacyAtMigrationPromise = new Promise<void>((resolve) => setImmediate(resolve))
-            .then(() => this.migrateLegacyAtMessages())
-            .catch((error) => {
-                if (this.closed) return
-                console.error('Failed to migrate legacy At messages in MongoDB', error)
-                this.onUpgradeProgress?.({ active: false, step: 0, total: 0, message: '' })
+    async migrateLegacyAtMessages(): Promise<void> {
+        if (this.closed || !this.mdb) return
+        if (this.legacyAtMigrationPromise) return this.legacyAtMigrationPromise
+
+        let migrationPromise: Promise<void>
+        migrationPromise = new Promise<void>((resolve) => setImmediate(resolve))
+            .then(() => this.runLegacyAtMigration())
+            .finally(() => {
+                if (this.legacyAtMigrationPromise === migrationPromise) this.legacyAtMigrationPromise = null
             })
+        this.legacyAtMigrationPromise = migrationPromise
+        return migrationPromise
     }
 
-    private async migrateLegacyAtMessages(): Promise<void> {
+    private async runLegacyAtMigration(): Promise<void> {
         if (this.closed || !this.mdb) return
         const metadata = this.mdb.collection<any>('__icalingua_storage_metadata')
         await runLegacyAtMigration({

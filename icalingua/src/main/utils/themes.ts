@@ -1,10 +1,29 @@
 import * as windowMgr from './windowManager'
 import * as menuMgr from '../ipc/menuManager'
-import { ipcMain, nativeTheme } from 'electron'
+import { BrowserWindow, ipcMain, nativeTheme } from 'electron'
+import getWinUrl from '../../utils/getWinUrl'
 import * as configMgr from './configManager'
 
 var themeList = ['light', 'dark']
 var themeData: any = {}
+
+// Static image viewers do not load the Vue theme service. Only send their appearance.
+const imageViewers = new Set<BrowserWindow>()
+
+function syncViewerTheme(win: BrowserWindow) {
+    if (win.isDestroyed()) return
+    win.webContents.send(
+        'imageViewer:theme',
+        themeData['--chat-surface'] === 'glass',
+        themeData['--chat-color-scheme'] === 'dark',
+    )
+}
+
+export function registerImageViewerTheme(win: BrowserWindow) {
+    imageViewers.add(win)
+    win.webContents.on('did-finish-load', () => syncViewerTheme(win))
+    win.once('closed', () => imageViewers.delete(win))
+}
 
 function syncNativeThemeSource() {
     const theme = configMgr.getConfig().theme
@@ -29,17 +48,23 @@ export function getThemeBackgroundColor() {
     return isDark ? '#131415' : '#FFFFFF'
 }
 
+/** 向支持主题的应用页面广播，排除固定浅色的登录页和外部网页。 */
+export function sendThemeToWindows(channel: string, ...args: unknown[]) {
+    const appUrl = new URL(getWinUrl()).href.split('#')[0]
+    for (const win of BrowserWindow.getAllWindows()) {
+        if (win.isDestroyed()) continue
+        const [url, route] = win.webContents.getURL().split('#')
+        if (url === appUrl && route?.split('?')[0] !== '/login') win.webContents.send(channel, ...args)
+    }
+}
+
 export function refreshTheme() {
-    windowMgr.sendToMainWindow('theme:refresh')
-    windowMgr.sendToAllChatWindows('theme:refresh')
-    windowMgr.sendToSettingsWindow('theme:refresh')
+    sendThemeToWindows('theme:refresh')
 }
 
 export function useTheme(theme: string) {
     syncNativeThemeSource()
-    windowMgr.sendToMainWindow('theme:use', theme)
-    windowMgr.sendToAllChatWindows('theme:use', theme)
-    windowMgr.sendToSettingsWindow('theme:use', theme)
+    sendThemeToWindows('theme:use', theme, configMgr.getConfig().uiStyle)
 }
 
 ipcMain.on('theme:list-complete', (_, list) => {
@@ -50,7 +75,11 @@ ipcMain.on('theme:list-complete', (_, list) => {
 })
 
 ipcMain.on('theme:theme-data', (_, data) => {
+    const changed =
+        data['--chat-surface'] !== themeData['--chat-surface'] ||
+        data['--chat-color-scheme'] !== themeData['--chat-color-scheme']
     themeData = data
+    if (changed) imageViewers.forEach(syncViewerTheme)
 })
 
 ipcMain.on('theme:set-complete', (_) => {

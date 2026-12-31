@@ -5,7 +5,7 @@ import Adapter, { CookiesDomain } from '@icalingua/types/Adapter'
 import IgnoreChatInfo from '@icalingua/types/IgnoreChatInfo'
 import LoginForm from '@icalingua/types/LoginForm'
 import Message from '@icalingua/types/Message'
-import MessagePageOptions from '@icalingua/types/MessagePage'
+import MessagePageOptions, { MessagePagination, MessageSearchPagination } from '@icalingua/types/MessagePage'
 import RoamingStamp from '@icalingua/types/RoamingStamp'
 import Room from '@icalingua/types/Room'
 import SearchableFriend from '@icalingua/types/SearchableFriend'
@@ -13,6 +13,7 @@ import SendMessageParams from '@icalingua/types/SendMessageParams'
 import StorageProvider from '@icalingua/types/StorageProvider'
 import ChatGroup from '@icalingua/types/ChatGroup'
 import SpecialFeature from '@icalingua/types/SpecialFeature'
+import { FavoriteRequest, FavoriteResponse } from '@icalingua/types/Favorites'
 import { app, dialog } from 'electron'
 import path from 'path'
 import axios from 'axios'
@@ -218,7 +219,34 @@ const initStorage = async () => {
     }
 }
 
+const unsupported = async (): Promise<never> => {
+    throw new Error('只读模式不支持此操作')
+}
+
 const adapter: Adapter = {
+    getUserProfile: unsupported,
+    getSelfProfile: unsupported,
+    setSelfNickname: unsupported,
+    setSelfSignature: unsupported,
+    setSelfAvatar: unsupported,
+    setGroupCard: unsupported,
+    setGroupAdmin: unsupported,
+    setGroupSpecialTitle: unsupported,
+    setGroupName: unsupported,
+    setGroupEssence: unsupported,
+    getGroupEssenceMessages: unsupported,
+    getGroupHonorInfo: unsupported,
+    setRoomNotifyMode: unsupported,
+    syncNotificationSettings: unsupported,
+    canSyncStickers: () => false,
+    syncStickersNow: unsupported,
+    setBridgeStickerSyncEnabled(enabled) {
+        if (enabled) throw new Error('只读模式不支持 Bridge 表情包同步')
+    },
+    canMigrateLegacyAtMessages: () => false,
+    async migrateLegacyAtMessages() {
+        throw new Error('只读模式不支持迁移旧版 @ 消息')
+    },
     // ==================== 需要实现的读取方法 ====================
 
     async createBot(form: LoginForm) {
@@ -263,7 +291,7 @@ const adapter: Adapter = {
         ui.setShutUp(true)
 
         // 加载所有房间和分组
-        ui.setAllRooms(await storage.getAllRooms())
+        await ui.loadAllRooms(() => storage.getAllRooms())
         ui.setAllChatGroups(await storage.getAllChatGroups())
 
         if (!updateInfo) {
@@ -289,9 +317,15 @@ const adapter: Adapter = {
 
         return messages
     },
-    async fetchMessagesBySender(roomId: number, senderId: number, offset: number): Promise<Message[]> {
+    async fetchMessagesBySender(
+        roomId: number,
+        senderId: number,
+        pagination: MessagePagination,
+        snapshotTime?: number,
+    ): Promise<Message[]> {
         await refreshRkeyIfNeeded()
-        const messages = (await storage.fetchMessagesBySender(roomId, String(senderId), offset, 20)) || []
+        const messages =
+            (await storage.fetchMessagesBySender(roomId, String(senderId), pagination, 20, snapshotTime)) || []
         for (const message of messages) {
             processMessageRkey(message)
         }
@@ -300,7 +334,7 @@ const adapter: Adapter = {
     async searchMessages(
         roomId: number,
         keyword: string,
-        offset: number,
+        pagination: MessageSearchPagination,
         senderId?: number,
         startTime?: number,
         endTime?: number,
@@ -310,7 +344,7 @@ const adapter: Adapter = {
             (await storage.searchMessages(
                 roomId,
                 keyword,
-                offset,
+                pagination,
                 20,
                 senderId === undefined ? undefined : String(senderId),
                 startTime,
@@ -322,11 +356,11 @@ const adapter: Adapter = {
         return messages
     },
 
-    async fetchImageMessages(roomId: number, offset: number, endTime?: number): Promise<Message[]> {
+    async fetchImageMessages(roomId: number, pagination: MessagePagination, endTime?: number): Promise<Message[]> {
         // 刷新 rkey（如果需要）
         await refreshRkeyIfNeeded()
 
-        const messages = (await storage.fetchImageMessages(roomId, offset, 30, endTime)) || []
+        const messages = (await storage.fetchImageMessages(roomId, pagination, 30, endTime)) || []
 
         // 替换消息中的 rkey
         for (const message of messages) {
@@ -519,7 +553,6 @@ const adapter: Adapter = {
         room.atMessageId = null
         await storage.updateRoom(roomId, { unreadCount: room.unreadCount, at: false, atMessageId: null })
         ui.updateRoom(room)
-        await updateTrayIcon()
     },
 
     async markMessageUnread(roomId: number, messageId: string): Promise<void> {
@@ -532,7 +565,6 @@ const adapter: Adapter = {
         room.atMessageId = null
         await storage.updateRoom(roomId, { unreadCount, at: false, atMessageId: null })
         ui.updateRoom(room)
-        await updateTrayIcon()
     },
 
     setRoomPriority(roomId: number, priority: 1 | 2 | 3 | 4 | 5): any {
@@ -565,6 +597,10 @@ const adapter: Adapter = {
 
     deleteMessage(roomId: number, messageId: string): any {
         // 只读模式不允许删除
+    },
+
+    async removeMessages(): Promise<{ ok: boolean; error: string }> {
+        return { ok: false, error: '只读模式不支持删除消息' }
     },
 
     hideMessage(roomId: number, messageId: string): any {
@@ -610,6 +646,24 @@ const adapter: Adapter = {
     getDisabledFeatures(): Promise<SpecialFeature[]> {
         // 只读模式禁用所有特殊功能
         return Promise.resolve([])
+    },
+    canUseNotifyMode: () => false,
+    canSyncNotificationSettings: () => false,
+
+    canSearchEmoticons: () => false,
+    canSetMessageReaction: () => false,
+    async setMessageReaction() {
+        throw new Error('只读模式不支持表情回应')
+    },
+    canUseFlashTransfer: () => false,
+    async flashTransferRequest() {
+        return { ok: false, error: '只读模式不支持 QQ 闪传' }
+    },
+    async searchEmoticons() {
+        throw new Error('只读模式不支持表情搜索')
+    },
+    async favoritesRequest(_request: FavoriteRequest): Promise<FavoriteResponse> {
+        return { ok: false, error: '只读模式不支持 QQ 收藏管理，请连接 oicq 或 Bridge' }
     },
 
     getLoginDevices(): any {

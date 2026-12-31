@@ -4,18 +4,29 @@ import IgnoreChatInfo from '@icalingua/types/IgnoreChatInfo'
 import Message from '@icalingua/types/Message'
 import Room from '@icalingua/types/Room'
 import ChatGroup from '@icalingua/types/ChatGroup'
-import MessagePageOptions, { MessageCursor } from '@icalingua/types/MessagePage'
-import StorageProvider from '@icalingua/types/StorageProvider'
 import DatabaseUpgradeProgress from '@icalingua/types/DatabaseUpgradeProgress'
-import { messageMatchesKeyword, normalizeSearchText } from './MessageSearchIndex'
-import { messageIdTime, messageIdsEquivalent } from './MessageId'
+import MessagePageOptions, {
+    MessageCursor,
+    MessagePageCursor,
+    MessagePagination,
+    MessageSearchPagination,
+} from '@icalingua/types/MessagePage'
+import StorageProvider from '@icalingua/types/StorageProvider'
 import {
     legacyAtMetadataName,
-    legacyAtMigrationVersion,
     legacyAtSearchKeyword,
+    legacyAtMigrationVersion,
     runLegacyAtMigration,
     tryMigrateLegacyAtMessage,
 } from './LegacyAtMigration'
+import { compareSearchPositions, messageMatchesKeyword, normalizeSearchText } from './MessageSearchIndex'
+import {
+    decodeMessageId,
+    getExactEquivalentMessageIdCandidates,
+    messageIdTime,
+    messageIdsEquivalent,
+    PRIVATE_MESSAGE_DEDUP_MAX_TIME_DRIFT_SEC,
+} from './MessageId'
 
 const insertMessageScript = [
     "if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 1 then return 0 end",
@@ -25,13 +36,31 @@ const insertMessageScript = [
 ].join('\n')
 
 const redisMessageReadBatchSize = 1000
+const redisMigrationRoomConcurrency = 8
+
+const mapWithConcurrencyAndYield = async <T, R>(
+    values: T[],
+    concurrency: number,
+    callback: (value: T, index: number) => Promise<R>,
+): Promise<R[]> => {
+    const results: R[] = []
+    const batchSize = Math.max(1, Math.trunc(concurrency))
+    for (let offset = 0; offset < values.length; offset += batchSize) {
+        results.push(
+            ...(await Promise.all(
+                values.slice(offset, offset + batchSize).map((value, index) => callback(value, offset + index)),
+            )),
+        )
+        if (offset + batchSize < values.length) await new Promise<void>((resolve) => setImmediate(resolve))
+    }
+    return results
+}
 
 export default class RedisStorageProvider implements StorageProvider {
     qid: string
     connStr: string
     redis: Redis.Redis
     onUpgradeProgress?: (progress: DatabaseUpgradeProgress) => void
-    private legacyAtMigrationStarted = false
     private legacyAtMigrationPromise: Promise<void> | null = null
     private closed = false
 
@@ -45,7 +74,6 @@ export default class RedisStorageProvider implements StorageProvider {
     async connect(): Promise<void> {
         this.redis = new Redis(this.connStr)
         await this.repairRoomAtMessageIds()
-        this.scheduleLegacyAtMigration()
     }
 
     private async repairRoomAtMessageIds(): Promise<void> {
@@ -304,6 +332,46 @@ export default class RedisStorageProvider implements StorageProvider {
         return await this.updateMessage(roomId, messageId, message)
     }
 
+    async removeMessages(roomId: number, messageIds: (string | number)[]): Promise<string[]> {
+        const idStrings = Array.from(
+            new Set(
+                (messageIds || [])
+                    .filter((id) => id !== undefined && id !== null && String(id) !== '')
+                    .map((id) => String(id)),
+            ),
+        )
+        if (!idStrings.length) return []
+        const hashKey = `${this.qid}:msg${roomId}:messages`
+        const listKey = `${this.qid}:msg${roomId}:msgIdList`
+        const raws = await this.redis.hmget(hashKey, ...idStrings)
+        const matched = new Set(idStrings.filter((_, index) => raws[index] != null))
+        const unresolved = idStrings.filter((id) => !matched.has(id))
+        if (unresolved.length) {
+            const candidateIds = new Set<string>()
+            for (const id of unresolved) {
+                const idTime = messageIdTime(id)
+                if (!idTime) continue
+                const windowIds = await this.redis.zrangebyscore(listKey, (idTime - 5) * 1000, (idTime + 5) * 1000)
+                for (const cid of windowIds) {
+                    if (!matched.has(cid) && unresolved.some((targetId) => messageIdsEquivalent(cid, targetId))) {
+                        candidateIds.add(cid)
+                    }
+                }
+            }
+            if (candidateIds.size > 0) {
+                const extraIds = Array.from(candidateIds)
+                const extraRaws = await this.redis.hmget(hashKey, ...extraIds)
+                extraIds.forEach((cid, idx) => {
+                    if (extraRaws[idx] != null) matched.add(cid)
+                })
+            }
+        }
+        const matchedIds = Array.from(matched)
+        if (!matchedIds.length) return []
+        await Promise.all([this.redis.hdel(hashKey, ...matchedIds), this.redis.zrem(listKey, ...matchedIds)])
+        return matchedIds
+    }
+
     /** 实现 {@link StorageProvider} 类的 `fetchMessage` 方法，
      * 是对 `msg${roomId}` 的"查多个"操作。
      *
@@ -414,41 +482,80 @@ export default class RedisStorageProvider implements StorageProvider {
     /** 按发送者查询消息记录。
      * @param roomId 房间 ID，为 0 时查询所有群（roomId < 0）
      * @param senderId 发送者 ID（字符串）
+     * @param snapshotTime 可选，只返回此时间及之前的消息
      */
-    async fetchMessagesBySender(roomId: number, senderId: string, skip: number, limit: number): Promise<Message[]> {
-        const senderIdNum = Number(senderId)
-        const scanRoom = async (rid: number): Promise<Message[]> => {
-            const allMsgKeys = await this.redis.zrevrange(`${this.qid}:msg${rid}:msgIdList`, 0, -1)
-            const matched: Message[] = []
-            for (const key of allMsgKeys) {
-                const msg = await this.redis.hget(`${this.qid}:msg${rid}:messages`, key)
-                if (!msg) continue
-                const message = JSON.parse(msg) as Message
-                if (message.senderId === senderIdNum) {
-                    if (roomId === 0) (message as any).roomId = rid
-                    matched.push(message)
-                }
+    private async scanRoomMessagePage(
+        roomId: number,
+        limit: number,
+        matches: (message: Message) => boolean,
+        { before, startTime, endTime }: { before?: MessagePageCursor; startTime?: number; endTime?: number },
+    ): Promise<Message[]> {
+        const boundary = before && { time: before.time, _id: before.id, roomId: before.roomId }
+        const maxTime = before ? Math.min(before.time, endTime ?? Infinity) : endTime
+        const batchSize = Math.min(redisMessageReadBatchSize, Math.max(64, limit))
+        const key = this.roomMessageListKey(roomId)
+        const matched: Message[] = []
+        for (let offset = 0; matched.length < limit; offset += batchSize) {
+            const ids = await this.redis.zrevrangebyscore(
+                key,
+                maxTime ?? '+inf',
+                startTime ?? '-inf',
+                'LIMIT',
+                offset,
+                batchSize,
+            )
+            for (const message of await this.getMessages(roomId, ids)) {
+                if (!matches(message)) continue
+                const time = Number(message.time || 0)
+                if (startTime !== undefined && time < startTime) continue
+                if (endTime !== undefined && time > endTime) continue
+                if (boundary && compareSearchPositions({ time, _id: message._id, roomId }, boundary) >= 0) continue
+                matched.push(message)
+                if (matched.length === limit) break
             }
-            return matched
+            if (ids.length < batchSize) break
         }
+        return matched
+    }
+
+    async fetchMessagesBySender(
+        roomId: number,
+        senderId: string,
+        pagination: MessagePagination,
+        limit: number,
+        snapshotTime?: number,
+    ): Promise<Message[]> {
+        const before = typeof pagination === 'number' ? undefined : pagination
+        const skip =
+            typeof pagination === 'number' && Number.isFinite(pagination) ? Math.max(0, Math.trunc(pagination)) : 0
+        const normalizedLimit = Number.isFinite(limit) ? Math.max(0, Math.trunc(limit)) : 0
+        const normalizedSnapshotTime = Number.isFinite(snapshotTime) ? Math.trunc(snapshotTime) : undefined
+        if (!normalizedLimit) return []
+
+        const senderIdNum = Number(senderId)
+        const scanLimit = skip + normalizedLimit
+        if (!Number.isSafeInteger(scanLimit)) return []
+
+        const scanRoom = (rid: number) =>
+            this.scanRoomMessagePage(rid, scanLimit, (message) => message.senderId === senderIdNum, {
+                before,
+                endTime: normalizedSnapshotTime,
+            })
 
         if (roomId === 0) {
             // 所有群模式
             const rooms = await this.getAllRooms()
             const groupRooms = rooms.filter((r) => r.roomId < 0)
-            const allMessages: Message[] = []
-            await Promise.all(
-                groupRooms.map(async (room) => {
-                    const msgs = await scanRoom(room.roomId)
-                    allMessages.push(...msgs)
-                }),
+            const roomMessages = await mapWithConcurrencyAndYield(
+                groupRooms,
+                redisMigrationRoomConcurrency,
+                async (room) => (await scanRoom(room.roomId)).map((message) => ({ ...message, roomId: room.roomId })),
             )
-            allMessages.sort((a, b) => b.time - a.time)
-            return allMessages.slice(skip, skip + limit).reverse()
+            const allMessages = roomMessages.flat()
+            allMessages.sort((left, right) => compareSearchPositions(right, left))
+            return allMessages.slice(skip, scanLimit).reverse()
         } else {
-            const allMatched = await scanRoom(roomId)
-            allMatched.sort((a, b) => b.time - a.time)
-            return allMatched.slice(skip, skip + limit).reverse()
+            return (await scanRoom(roomId)).slice(skip, scanLimit).reverse()
         }
     }
 
@@ -459,7 +566,7 @@ export default class RedisStorageProvider implements StorageProvider {
     async searchMessages(
         roomId: number,
         keyword: string,
-        skip: number,
+        pagination: MessageSearchPagination,
         limit: number,
         senderId?: string,
         startTime?: number,
@@ -467,25 +574,28 @@ export default class RedisStorageProvider implements StorageProvider {
     ): Promise<Message[]> {
         const lowerKeyword = normalizeSearchText(keyword)
 
-        const scanRoom = async (targetRoomId: number, includeRoomId: boolean): Promise<Message[]> => {
-            const allMsgKeys = await this.redis.zrevrange(`${this.qid}:msg${targetRoomId}:msgIdList`, 0, -1)
-            const messages = await this.getMessages(targetRoomId, allMsgKeys)
-            return messages.filter((message) => {
-                if (!messageMatchesKeyword(message, lowerKeyword)) return false
-                if (senderId !== undefined && message.senderId !== Number(senderId)) return false
-                if (startTime !== undefined && Number(message.time || 0) < startTime) return false
-                if (endTime !== undefined && Number(message.time || 0) > endTime) return false
-                if (includeRoomId) message.roomId = targetRoomId
-                return true
-            })
-        }
+        const before = typeof pagination === 'number' ? undefined : pagination
+        const skip = typeof pagination === 'number' ? pagination : 0
+        const perRoomLimit = skip + limit
+        const scanRoom = (rid: number) =>
+            this.scanRoomMessagePage(
+                rid,
+                perRoomLimit,
+                (message) =>
+                    messageMatchesKeyword(message, lowerKeyword) &&
+                    (senderId === undefined || message.senderId === Number(senderId)),
+                { before, startTime, endTime },
+            )
 
-        const matched =
-            roomId === 0
-                ? (await Promise.all((await this.getAllRooms()).map((room) => scanRoom(room.roomId, true)))).flat()
-                : await scanRoom(roomId, false)
-        matched.sort((a, b) => b.time - a.time)
-        return matched.slice(skip, skip + limit)
+        if (roomId !== 0) return (await scanRoom(roomId)).slice(skip, perRoomLimit)
+        const roomIds = (await this.getAllRooms()).map((room) => Number(room.roomId))
+        const pages = await mapWithConcurrencyAndYield(roomIds, redisMigrationRoomConcurrency, async (rid) =>
+            (await scanRoom(rid)).map((message) => ({ ...message, roomId: rid })),
+        )
+        return pages
+            .flat()
+            .sort((left, right) => compareSearchPositions(right, left))
+            .slice(skip, perRoomLimit)
     }
 
     /** 实现 {@link StorageProvider} 类的 `fetchImageMessages` 方法，
@@ -494,29 +604,25 @@ export default class RedisStorageProvider implements StorageProvider {
      * 在浏览聊天图片时，该方法被调用。
      * @param endTime 可选，只返回时间小于等于此值的消息（用于从指定月份开始加载）
      */
-    async fetchImageMessages(roomId: number, skip: number, limit: number, endTime?: number): Promise<Message[]> {
-        const allMsgKeys = await this.redis.zrevrange(`${this.qid}:msg${roomId}:msgIdList`, 0, -1)
-        const imageMessages: Message[] = []
-        let skipped = 0
-
-        for (const key of allMsgKeys) {
-            if (imageMessages.length >= limit) break
-            const msg = await this.redis.hget(`${this.qid}:msg${roomId}:messages`, key)
-            const message = JSON.parse(msg) as Message
-            // 如果指定了 endTime，跳过时间大于 endTime 的消息
-            if (endTime && message.time > endTime) continue
-            // 检查 files 数组中是否有图片类型
-            const hasImage = message.files?.some((file) => file.type?.startsWith('image/'))
-            if (hasImage) {
-                if (skipped < skip) {
-                    skipped++
-                } else {
-                    imageMessages.push(message)
-                }
-            }
-        }
-
-        return imageMessages
+    async fetchImageMessages(
+        roomId: number,
+        pagination: MessagePagination,
+        limit: number,
+        endTime?: number,
+    ): Promise<Message[]> {
+        const before = typeof pagination === 'number' ? undefined : pagination
+        const skip = typeof pagination === 'number' ? pagination : 0
+        // Legacy image browsing includes missing timestamps even before the Unix epoch.
+        const beforeEpoch = endTime < 0
+        const messages = await this.scanRoomMessagePage(
+            roomId,
+            skip + limit,
+            (message) =>
+                (!beforeEpoch || !(message.time > endTime)) &&
+                message.files?.some((file) => file.type?.startsWith('image/')),
+            { before, endTime: beforeEpoch ? 0 : endTime || undefined },
+        )
+        return messages.slice(skip, skip + limit)
     }
 
     /** 实现 {@link StorageProvider} 类的 `getMessage` 方法，
@@ -533,16 +639,36 @@ export default class RedisStorageProvider implements StorageProvider {
         const exactMessage = await this.redis.hget(key, `${messageId}`)
         if (exactMessage) return JSON.parse(exactMessage) as Message
 
+        const decoded = decodeMessageId(messageId)
+        if (!decoded) return null
+
+        const exactCandidates = getExactEquivalentMessageIdCandidates(messageId)
+        if (exactCandidates.length) {
+            const candidateValues = await this.redis.hmget(key, ...exactCandidates)
+            const hit = candidateValues.find(Boolean)
+            if (hit) return JSON.parse(hit) as Message
+        }
+
         const time = messageIdTime(messageId)
-        if (time === null) return null
-        const targetTime = time * 1000
-        const ids = await this.redis.zrangebyscore(
-            this.roomMessageListKey(roomId),
-            targetTime - 2000,
-            targetTime + 2000,
-        )
-        const candidates = await this.getMessages(roomId, ids)
-        return candidates.find((candidate) => messageIdsEquivalent(candidate._id, messageId)) || null
+        if (time !== null) {
+            const targetTime = time * 1000
+            const windowMs = PRIVATE_MESSAGE_DEDUP_MAX_TIME_DRIFT_SEC * 1000
+            const ids = await this.redis.zrangebyscore(
+                this.roomMessageListKey(roomId),
+                targetTime - windowMs,
+                targetTime + windowMs,
+            )
+            const candidates = await this.getMessages(roomId, ids)
+            return candidates.find((candidate) => messageIdsEquivalent(candidate._id, messageId)) || null
+        }
+
+        // 仅在缺失时间戳提示（time === 0）时有界扫描最近消息，避免长列表全量遍历
+        const listKey = this.roomMessageListKey(roomId)
+        const ids = await this.redis.zrevrange(listKey, 0, 1999)
+        const matchedId = ids.find((id) => messageIdsEquivalent(id, messageId))
+        if (!matchedId) return null
+        const raw = await this.redis.hget(key, matchedId)
+        return raw ? (JSON.parse(raw) as Message) : null
     }
 
     /** 实现 {@link StorageProvider} 类的 `fetchMessagesAround` 方法，
@@ -675,19 +801,21 @@ export default class RedisStorageProvider implements StorageProvider {
         return true
     }
 
-    private scheduleLegacyAtMigration(): void {
-        if (!this.redis || this.closed || this.legacyAtMigrationStarted) return
-        this.legacyAtMigrationStarted = true
-        this.legacyAtMigrationPromise = new Promise<void>((resolve) => setImmediate(resolve))
-            .then(() => this.migrateLegacyAtMessages())
-            .catch((error) => {
-                if (this.closed) return
-                console.error('Failed to migrate legacy At messages in Redis', error)
-                this.onUpgradeProgress?.({ active: false, step: 0, total: 0, message: '' })
+    async migrateLegacyAtMessages(): Promise<void> {
+        if (this.closed || !this.redis) return
+        if (this.legacyAtMigrationPromise) return this.legacyAtMigrationPromise
+
+        let migrationPromise: Promise<void>
+        migrationPromise = new Promise<void>((resolve) => setImmediate(resolve))
+            .then(() => this.runLegacyAtMigration())
+            .finally(() => {
+                if (this.legacyAtMigrationPromise === migrationPromise) this.legacyAtMigrationPromise = null
             })
+        this.legacyAtMigrationPromise = migrationPromise
+        return migrationPromise
     }
 
-    private async migrateLegacyAtMessages(): Promise<void> {
+    private async runLegacyAtMigration(): Promise<void> {
         if (this.closed || !this.redis) return
         await runLegacyAtMigration({
             isClosed: () => this.closed,

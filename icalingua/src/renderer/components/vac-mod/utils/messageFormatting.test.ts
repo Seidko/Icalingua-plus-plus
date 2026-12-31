@@ -1,15 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import {
-    createForwardOpenEvent,
-    parseForwardCard,
-    parseForwardPreview,
-    parseForwardResource,
-    stripForwardPreview,
-} from './forwardMessage'
+import { createForwardOpenEvent, parseForwardCard, parseForwardPreview, parseForwardResource } from './forwardMessage'
 import { formatMessageParts, padFaceId, parseMessageText } from './messageFormatting'
-import { convertLegacyIcalinguaAt, encodeIcalinguaAt } from '../../../../utils/icalinguaAt'
+import { convertLegacyIcalinguaAt, decodeIcalinguaAtName, encodeIcalinguaAt } from '../../../../utils/icalinguaAt'
 
 test('parses message tokens and preserves line breaks', () => {
     assert.deepEqual(parseMessageText('hello\n[Face: 12]\n[Forward: resource]'), [
@@ -97,6 +91,7 @@ test('uses XML escaping for new @ markers', () => {
             value: `A&B <C> "D" 'E'`,
         },
     ])
+    assert.equal(decodeIcalinguaAtName('&#65; &#x41; &AMP;'), '&#65; &#x41; &AMP;')
 })
 
 test('converts legacy @ markers to the current format and reports offsets', () => {
@@ -129,6 +124,15 @@ test('downgrades QLottie and applies spacing only to plain text', () => {
         formatMessageParts('<IcaAt qq=invalid>中文ABC</IcaAt>', { usePanguJs: true })[0].value,
         '<IcaAt qq=invalid>中文ABC</IcaAt>',
     )
+})
+
+test('renders qq=0 IcaAt markers as plain text without exposing raw markup', () => {
+    assert.deepEqual(formatMessageParts('<IcaAt qq=0>@Alice</IcaAt> hello'), [{ value: '@Alice' }, { value: ' hello' }])
+    assert.equal(
+        formatMessageParts('<IcaAt qq=invalid>中文ABC</IcaAt>', { usePanguJs: true })[0].value,
+        '<IcaAt qq=invalid>中文ABC</IcaAt>',
+    )
+    assert.equal(formatMessageParts('<IcaAt qq=-1>@Bob</IcaAt>')[0].value, '<IcaAt qq=-1>@Bob</IcaAt>')
 })
 
 test('pads face identifiers', () => {
@@ -169,11 +173,6 @@ test('handles forwarded-message resource IDs and JSON previews', () => {
         messages: ['First', 'Second'],
         footer: 'Chat record',
     })
-    assert.equal(
-        stripForwardPreview(`Group chat\nFirst\nSecond\n[Forward: res-123]`, parseForwardCard(code)),
-        '[Forward: res-123]',
-    )
-    assert.equal(stripForwardPreview('[Forward: res-123]', parseForwardCard(undefined)), '[Forward: res-123]')
     assert.deepEqual(
         parseForwardCard(
             '<msg action="viewMultiMsg" brief="[Chat record]"><item><title>Group chat</title><title>Alice: hello</title><title>Bob: world</title><summary>View 2 forwarded messages</summary></item></msg>',

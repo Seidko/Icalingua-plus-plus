@@ -42,6 +42,16 @@
             </template>
         </room-header>
 
+        <MessageReactionPicker
+            v-if="reactionPickerMessage"
+            :key="reactionPicker.messageId + ':' + reactionPicker.x + ':' + reactionPicker.y"
+            :x="reactionPicker.x"
+            :y="reactionPicker.y"
+            :reactions="reactionPickerMessage.emoji_reactions"
+            @pick="pickMessageReaction"
+            @close="reactionPicker = null"
+        />
+
         <div ref="scrollContainer" class="vac-container-scroll" @scroll="containerScroll">
             <slot name="messages-top" />
             <loader :show="loadingMessages" />
@@ -66,7 +76,7 @@
                     </transition>
                     <transition name="vac-fade-message">
                         <infinite-loading
-                            v-if="messages.length && optimizeMethod === 'none'"
+                            v-if="messages.length && optimizeMethod === 'none' && $route.name !== 'history-page'"
                             :class="{ 'vac-infinite-loading': !messagesLoaded }"
                             spinner="spiral"
                             direction="top"
@@ -103,12 +113,16 @@
                     <transition-group :key="roomId" name="vac-fade-message">
                         <div
                             v-for="(m, i) in messages.slice(visibleViewport.head, visibleViewport.tail)"
-                            :key="m._id"
+                            :key="messageKey ? messageKey(m) : m._id"
+                            class="vac-message-item"
+                            :data-message-index="i + visibleViewport.head"
+                            :data-message-key="messageKey ? messageKey(m) : null"
                             @dblclick="replyMessage(m, $event)"
                         >
                             <message
                                 :current-user-id="currentUserId"
                                 :message="m"
+                                :date-refresh-key="dateRefreshKey"
                                 :show-date="
                                     i + visibleViewport.head > 0 &&
                                     m.date !== messages[i + visibleViewport.head - 1].date
@@ -134,6 +148,8 @@
                                 :usePanguJs="usePanguJsRecv"
                                 @open-file="openFile"
                                 @ctx="msgctx($event, m)"
+                                :can-react="canReactToMessage(m)"
+                                @toggle-reaction="toggleMessageReaction(m, $event)"
                                 @avatar-ctx="avatarCtx(m, $event)"
                                 @download-image="$emit('download-image', $event)"
                                 @open-image="openMessageImage"
@@ -146,7 +162,9 @@
                                 @reply="replyMessage(m, $event)"
                                 @inline-command="useMessageInlineCommand(m, $event)"
                                 :hide-chat-image-by-default="hideChatImageByDefault"
+                                :use-chat-image-thumbnail="useChatImageThumbnail"
                                 :hide-chat-video-by-default="hideChatVideoByDefault"
+                                :play-chat-video-in-new-window="playChatVideoInNewWindow"
                                 :local-image-viewer-by-default="localImageViewerByDefault"
                                 :disableQLottie="disableQLottie"
                                 :record-path="recordPath"
@@ -240,6 +258,7 @@
                 :linkify="linkify"
                 :showForwardPanel="showForwardPanel"
                 :usePanguJs="usePanguJsRecv"
+                :use-chat-image-thumbnail="useChatImageThumbnail"
                 @reset-message="resetMessage"
                 @open-forward="$emit('open-forward', $event)"
             >
@@ -260,6 +279,8 @@
                 :standalone="standalone"
             />
             <div
+                v-glass-lens="16"
+                class="vac-edit-notice"
                 style="padding-top: 10px; padding-left: 10px; color: var(--panel-color-desc)"
                 v-if="editAndResend"
                 v-show="showFooter"
@@ -267,16 +288,32 @@
                 编辑重发
             </div>
 
-            <!-- 多图预览条：位于输入框上方，类似回复面板 -->
+            <!-- 待发送附件预览条：位于输入框上方，统一展示图片与文件 -->
             <transition name="vac-slide-up">
-                <div v-if="imageFiles.length && showFooter" class="vac-attached-images-bar">
+                <div v-if="files.length && showFooter" v-glass-lens="16" class="vac-attached-images-bar">
                     <div class="vac-attached-images-list" @wheel.prevent="onImageListWheel">
-                        <div v-for="(img, idx) in imageFiles" :key="idx" class="vac-attached-image-item">
-                            <img :src="img" @click="openImage(img)" />
-                            <div class="vac-attached-image-remove" @click="removeImage(idx)">
-                                <svg-icon name="close" param="image" />
+                        <template v-for="(file, idx) in files">
+                            <div v-if="isAttachedImage(file)" :key="idx" class="vac-attached-image-item">
+                                <img :src="file.localUrl || file.url" @click="openImage(file.localUrl || file.url)" />
+                                <div class="vac-attached-image-remove" @click="removeFile(idx)">
+                                    <svg-icon name="close" param="image" />
+                                </div>
                             </div>
-                        </div>
+                            <div v-else :key="idx" class="vac-attached-file-item" :title="getAttachedFileName(file)">
+                                <div class="vac-attached-file-icon">
+                                    <svg-icon :name="isAttachedAudio(file) ? 'microphone' : 'file'" />
+                                </div>
+                                <div class="vac-attached-file-meta">
+                                    <div class="vac-attached-file-name">{{ getAttachedFileName(file) }}</div>
+                                    <div v-if="formatAttachedFileSize(file.size)" class="vac-attached-file-size">
+                                        {{ formatAttachedFileSize(file.size) }}
+                                    </div>
+                                </div>
+                                <div class="vac-attached-image-remove" @click="removeFile(idx)">
+                                    <svg-icon name="close" param="image" />
+                                </div>
+                            </div>
+                        </template>
                     </div>
                     <div class="vac-icon-reply">
                         <div class="vac-svg-button" @click="resetMediaFile">
@@ -286,7 +323,7 @@
                 </div>
             </transition>
 
-            <div class="vac-box-footer" v-show="showFooter">
+            <div v-glass-lens="22" class="vac-box-footer" v-show="showFooter">
                 <el-dialog
                     title="发送语音"
                     :visible.sync="audioDialogVisible"
@@ -343,41 +380,6 @@
                     </span>
                 </el-dialog>
 
-                <div v-if="videoFiles.length" class="vac-media-container">
-                    <div class="vac-svg-button vac-icon-media" @click="resetMediaFile">
-                        <slot name="image-close-icon">
-                            <svg-icon name="close" param="image" />
-                        </slot>
-                    </div>
-                    <div ref="mediaFile" class="vac-media-file">
-                        <video width="100%" height="100%" controls>
-                            <source :src="videoFiles[0]" type="video/mp4" />
-                            <source :src="videoFiles[0]" type="video/ogg" />
-                            <source :src="videoFiles[0]" type="video/webm" />
-                        </video>
-                    </div>
-                </div>
-
-                <div
-                    v-else-if="files.length && !imageFiles.length && !videoFiles.length"
-                    class="vac-file-container"
-                    :class="{ 'vac-file-container-edit': editedMessage._id }"
-                >
-                    <div class="vac-icon-file-room">
-                        <slot name="file-icon">
-                            <svg-icon name="file" />
-                        </slot>
-                    </div>
-                    <div class="vac-file-message-room" :title="files[0].name + '.' + files[0].extension">
-                        {{ files[0].name + '.' + files[0].extension }}
-                    </div>
-                    <div class="vac-svg-button vac-icon-remove" @click="resetMessage(null, true)">
-                        <slot name="file-close-icon">
-                            <svg-icon name="close" />
-                        </slot>
-                    </div>
-                </div>
-
                 <transition name="vac-fade-search-input">
                     <SearchInput
                         ref="quickface"
@@ -430,18 +432,11 @@
                 </transition>
 
                 <textarea
-                    v-show="!files.length || imageFiles.length || videoFiles.length"
                     ref="roomTextarea"
                     :placeholder="textMessages.TYPE_MESSAGE"
                     class="vac-textarea"
                     :class="{
                         'vac-textarea-outline': editAndResend,
-                    }"
-                    :style="{
-                        'min-height': `${
-                            mediaDimensions ? `min(calc( 100vh - 120px), ${mediaDimensions.height}px)` : '20px'
-                        }`,
-                        'padding-left': `${mediaDimensions ? mediaDimensions.width - 10 : 12}px`,
                     }"
                     @input="onChangeInput"
                     @keydown="onTextareaKeydown"
@@ -484,7 +479,7 @@
                         </slot>
                     </div>
 
-                    <el-popover placement="top" trigger="hover">
+                    <el-popover placement="top" trigger="hover" popper-class="file-send-menu">
                         <div
                             slot="reference"
                             v-if="showFiles"
@@ -502,17 +497,20 @@
                             @click="launchFilePicker(false)"
                             style="text-align: center; width: 100%"
                         >
-                            识别媒体发送 (图标左键)
+                            识别媒体发送<span class="file-send-hint">图标左键</span>
                         </el-button>
                         <!-- 分割线-->
-                        <div style="height: 1px; background-color: #ebebeb; margin: 0 5px"></div>
+                        <div
+                            class="file-send-divider"
+                            style="height: 1px; background-color: #ebebeb; margin: 0 5px"
+                        ></div>
                         <el-button
                             type="text"
                             icon="el-icon-paperclip"
                             @click="launchFilePicker(true)"
                             style="text-align: center; width: 100%"
                         >
-                            仅以文件发送 (图标右键)
+                            仅以文件发送<span class="file-send-hint">图标右键</span>
                         </el-button>
                     </el-popover>
 
@@ -544,7 +542,8 @@
 
                     <div
                         v-if="showSendIcon"
-                        class="vac-svg-button"
+                        class="vac-svg-button chat-send"
+                        title="发送"
                         :class="{ 'vac-send-disabled': isMessageEmpty }"
                         @click.left="sendMessage"
                         @click.middle="sendStructMessage"
@@ -576,16 +575,30 @@ import RoomMessageReply from './RoomMessageReply'
 import RoomForwardMessage from './RoomForwardMessage'
 import Message from '../Message/Message'
 import MessageAudio from '../Message/MessageAudio'
+import MessageReactionPicker from '../Message/MessageReactionPicker'
 import SearchInput from '../../../SearchInput'
 
 import faceNames from '../../../../../../static/faceNames'
 import getStaticPath from '../../../../../utils/getStaticPath'
 
 import ipc from '../../../../utils/ipc'
+import formatFileSize from '../../../../../utils/formatFileSize'
+import {
+    getFileDisplayName,
+    hasMediaCandidate,
+    normalizeDroppedFileType,
+    splitFileName,
+} from '../../../../utils/processFiles'
+import { buildRoomViewerImageList } from '../../../../utils/imageVisualKind'
+import { createRoomViewerHistoryContext } from '../../../../../utils/imageViewerHistory'
+import { toQqImageOriginalUrl } from '../../../../utils/qqImageUrl'
+import { playMessageDissolve } from '../../../../utils/messageDissolveEffect'
 import { compareMessageOrder, messageIdKey } from '../../../../utils/messageOrder'
+import { glassEnabled, whileGlassActive } from '../../../../utils/chatSurface'
+import { observeGlassFooter } from '../../../../utils/observeGlassFooter'
 import { createRendererLifecycleScope } from '../../../../utils/rendererLifecycleScope'
 import { detectMobile, iOSDevice } from '../../utils/mobileDetection'
-import { isImageFile, isVideoFile, isAudioFile } from '../../utils/mediaFile'
+import { isImageFile, isAudioFile } from '../../utils/mediaFile'
 import { getOrderedMessageParts } from '../../utils/messageMediaOrder'
 import Recorder from '../../utils/recorder'
 import groupMemberCache from '@/utils/groupMemberCache'
@@ -601,6 +614,10 @@ let keyToSendMessage
 // scroll
 const scrollOffset = 300
 
+function getCurrentDateKey(date = new Date()) {
+    return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime()
+}
+
 export default {
     name: 'Room',
     components: {
@@ -612,6 +629,7 @@ export default {
         RoomForwardMessage,
         Message,
         MessageAudio,
+        MessageReactionPicker,
         SearchInput,
     },
     directives: {
@@ -626,6 +644,7 @@ export default {
         roomId: { type: [String, Number], required: true },
         loadFirstRoom: { type: Boolean, required: true },
         messages: { type: Array, required: true },
+        messageKey: { type: Function, default: null },
         messagesLoaded: { type: Boolean, required: true },
         menuActions: { type: Array, required: true },
         messageActions: { type: Array, required: true },
@@ -658,18 +677,20 @@ export default {
         pendingMessagesCount: { type: Number, required: false, default: 0 },
         standalone: { type: Boolean, default: false },
         windowDragEnabled: { type: Boolean, default: false },
+        canLoadImageHistory: { type: Boolean, default: true },
     },
     data() {
         return {
             editedMessage: {},
             messageReply: null,
+            messageReactionsEnabled: false,
+            reactionPicker: null,
+            sendingReactions: new Set(),
             loadingMessages: false,
             loadingHeadMessages: false,
             loadingTailMessages: false,
             files: [],
-            imageFiles: [],
-            videoFiles: [],
-            mediaDimensions: null,
+            attachedObjectUrls: new Set(),
             fileDialog: false,
             emojiOpened: false,
             scrollIcon: false,
@@ -701,7 +722,9 @@ export default {
             },
             optimizeMethod: 'infinite-loading',
             hideChatImageByDefault: false,
+            useChatImageThumbnail: true,
             hideChatVideoByDefault: false,
+            playChatVideoInNewWindow: null,
             localImageViewerByDefault: false,
             disableQLottie: false,
             recordPath: '',
@@ -730,7 +753,10 @@ export default {
             audioRecordingStartedAt: 0,
             messageDraftSaveTimer: null,
             pendingMessageDraft: '',
+            dateRefreshKey: getCurrentDateKey(),
+            dateRefreshTimer: null,
             messageListSnapshot: {
+                roomId: this.roomId,
                 length: Array.isArray(this.messages) ? this.messages.length : 0,
                 firstId: Array.isArray(this.messages) && this.messages.length ? this.messages[0]._id : null,
                 lastId:
@@ -746,6 +772,20 @@ export default {
         },
         room() {
             return this.rooms.find((room) => room.roomId === this.roomId) || {}
+        },
+        canReactInRoom() {
+            return (
+                this.messageReactionsEnabled &&
+                this.room.roomId < 0 &&
+                !this.forwardResId &&
+                this.$route.name !== 'history-page' &&
+                this.$route.name !== 'member-history-page'
+            )
+        },
+        reactionPickerMessage() {
+            if (!this.reactionPicker || this.reactionPicker.roomId !== this.room.roomId) return null
+            const message = this.findMessageById(this.reactionPicker.messageId)
+            return this.canReactToMessage(message) ? message : null
         },
         hasValidRoom() {
             const roomId = Number(this.room.roomId)
@@ -796,6 +836,9 @@ export default {
         audioRecordingHint() {
             return this.isAudioStarting ? '准备完成后再开始说话' : '点击“完成”结束录音'
         },
+        imageFiles() {
+            return this.files.filter((file) => this.isAttachedImage(file)).map((file) => file.localUrl || file.url)
+        },
     },
     watch: {
         hasValidRoom(val) {
@@ -823,7 +866,23 @@ export default {
             if (val) this.infiniteState.head = null
             else if (!val) this.focusTextarea(true)
         },
+        visibleViewport: {
+            deep: true,
+            handler() {
+                if (!this.mouseSelecting) return
+                this.mouseSelectBounds = null
+            },
+        },
         async room(newVal, oldVal) {
+            if (newVal.roomId !== oldVal.roomId) {
+                this.reactionPicker = null
+                this.cancelQueuedScrollToBottom()
+                if (this.onScrolling !== null) {
+                    this.lifecycleScope.cancelTimeout(this.onScrolling)
+                    this.onScrolling = null
+                }
+                this.lastScrollPosition.top = 0
+            }
             if (newVal.roomId && newVal.roomId !== oldVal.roomId) {
                 this.clearAudioSessions()
                 this.loadingMessages = true
@@ -840,28 +899,33 @@ export default {
                 this.scrollMessagesCount = 0
             }
         },
-        messages(newVal, oldVal) {
+        messages(newVal) {
             if (this.mouseSelecting) this.mouseSelectBounds = null
             const currentSnapshot = {
+                roomId: this.roomId,
                 length: newVal ? newVal.length : 0,
                 firstId: newVal && newVal.length ? newVal[0]._id : null,
                 lastId: newVal && newVal.length ? newVal[newVal.length - 1]._id : null,
             }
-            const previousSnapshot =
-                oldVal === newVal
-                    ? this.messageListSnapshot
-                    : {
-                          length: oldVal ? oldVal.length : 0,
-                          firstId: oldVal && oldVal.length ? oldVal[0]._id : null,
-                          lastId: oldVal && oldVal.length ? oldVal[oldVal.length - 1]._id : null,
-                      }
+            // Vue can batch in-place appends and array replacements in the same update.
+            const previousSnapshot = this.messageListSnapshot
             this.messageListSnapshot = currentSnapshot
 
             const element = this.$refs.scrollContainer
             if (!element) return
 
             const newLen = currentSnapshot.length
-            const oldLen = previousSnapshot.length
+            // Forwarded conversations arrive as a complete document, before setResId.
+            // Never treat that batch as a live chat append or follow its tail.
+            if (this.$route.name === 'history-page') {
+                this.visibleViewport.head = 0
+                this.visibleViewport.tail = newLen
+                if (!previousSnapshot.length) element.scrollTop = 0
+                return
+            }
+
+            // A batched room switch can replace a whole page with another of the same length.
+            const oldLen = previousSnapshot.roomId === currentSnapshot.roomId ? previousSnapshot.length : 0
             const offset = newLen - oldLen
             const wasLoadingTailMessages = this.loadingTailMessages
 
@@ -898,7 +962,7 @@ export default {
             }
 
             // 新增单条消息
-            if (oldLen === newLen - 1) {
+            if (oldLen > 0 && oldLen === newLen - 1) {
                 this.loadingMessages = false
 
                 // A one-message final tail page is pagination, not a live message.
@@ -951,22 +1015,24 @@ export default {
         files() {
             this.updateMessageEmptyState()
         },
+        msgsToForward(list) {
+            this.$emit('forward-selection-change', Array.isArray(list) ? list.length : 0)
+        },
     },
     async mounted() {
         this.restoreMessageDraft()
+        if (this.$el.closest('.glass-chat')) {
+            this.lifecycleScope.addCleanup(
+                whileGlassActive(() => observeGlassFooter(this.$el, this.$refs.scrollContainer, this.$refs.roomFooter)),
+            )
+        }
 
         this.lifecycleScope.onEvent(window, 'paste', (event) => {
             console.log(event.clipboardData.files)
             const imageHTML = event.clipboardData.getData('text/html') || '.'
             console.log(imageHTML)
             if (event.clipboardData.files && event.clipboardData.files.length) {
-                // Using the path attribute to get absolute file path
-                if (!event.clipboardData.files[0].path) {
-                    console.log('No file path found.')
-                    this.onFileChange(event.clipboardData.files)
-                    return
-                }
-                this.$emit('open-choose-file-type', event.clipboardData.files)
+                this.handleIncomingFiles(event.clipboardData.files)
             } else if (imageHTML.indexOf('<img ') !== -1) {
                 try {
                     const imageMatch = imageHTML.match(/<img [^>]*>/)[0]
@@ -993,13 +1059,7 @@ export default {
                 }
             }
             if (event.dataTransfer.files.length) {
-                // Using the path attribute to get absolute file path
-                if (!event.dataTransfer.files[0].path) {
-                    console.log('No file path found.')
-                    this.onFileChange(event.dataTransfer.files)
-                    return
-                }
-                this.$emit('open-choose-file-type', event.dataTransfer.files)
+                this.handleIncomingFiles(event.dataTransfer.files)
             } else if (event.dataTransfer.getData('text/html')) {
                 //富文本中的图片
                 const imageHTML = event.dataTransfer.getData('text/html')
@@ -1019,11 +1079,24 @@ export default {
     },
     async created() {
         this.lifecycleScope = createRendererLifecycleScope()
-        this.optimizeMethod = await ipc.getOptimizeMethodSetting()
-        if (this.$route.name === 'history-page' || this.$route.name === 'member-history-page')
-            this.optimizeMethod = 'none'
+        this.scheduleDateRefresh()
+        this.lifecycleScope.onIpc('openMessageReactionPicker', (_, target) => {
+            if (target.roomId === this.room.roomId && this.canReactToMessage(this.findMessageById(target.messageId))) {
+                this.reactionPicker = target
+            }
+        })
+        this.lifecycleScope.onIpc('gotOnlineData', (_, data) => {
+            this.messageReactionsEnabled = data.canSetMessageReaction === true
+        })
+        ipc.canSetMessageReaction().then((enabled) => {
+            this.messageReactionsEnabled = enabled
+        })
+        const routeOptimizeMethod = this.$route.name === 'history-page' ? 'none' : null
+        this.optimizeMethod = routeOptimizeMethod || (await ipc.getOptimizeMethodSetting())
         keyToSendMessage = await ipc.getKeyToSendMessage()
-        this.lifecycleScope.onIpc('setOptimizeMethodSetting', (_, method) => (this.optimizeMethod = method))
+        this.lifecycleScope.onIpc('setOptimizeMethodSetting', (_, method) => {
+            if (!routeOptimizeMethod) this.optimizeMethod = method
+        })
         this.lifecycleScope.onIpc('startForward', (_, _id) => {
             if (this.showForwardPanel) return
             const message = this.findMessageById(_id)
@@ -1051,9 +1124,18 @@ export default {
         this.lifecycleScope.onIpc('setHideChatImageByDefault', (_, hideChatImageByDefault) => {
             this.hideChatImageByDefault = hideChatImageByDefault
         })
-        this.hideChatVideoByDefault = await ipc.getHideChatVideoByDefault()
-        this.lifecycleScope.onIpc('setHideChatVideoByDefault', (_, hideChatVideoByDefault) => {
-            this.hideChatVideoByDefault = hideChatVideoByDefault
+        const { hideChatVideoByDefault, playChatVideoInNewWindow, useChatImageThumbnail } = await ipc.getSettings()
+        this.hideChatVideoByDefault = hideChatVideoByDefault
+        this.playChatVideoInNewWindow = playChatVideoInNewWindow
+        this.useChatImageThumbnail = typeof useChatImageThumbnail === 'boolean' ? useChatImageThumbnail : true
+        this.lifecycleScope.onIpc('setHideChatVideoByDefault', (_, enabled) => {
+            this.hideChatVideoByDefault = enabled
+        })
+        this.lifecycleScope.onIpc('setPlayChatVideoInNewWindow', (_, enabled) => {
+            this.playChatVideoInNewWindow = enabled
+        })
+        this.lifecycleScope.onIpc('setUseChatImageThumbnail', (_, enabled) => {
+            this.useChatImageThumbnail = enabled
         })
         this.localImageViewerByDefault = (await ipc.getSettings()).localImageViewerByDefault
         this.lifecycleScope.onIpc('setLocalImageViewerByDefault', (_, localImageViewerByDefault) => {
@@ -1072,8 +1154,12 @@ export default {
         this.lifecycleScope.onIpc('forwardSingleMessage', (_, _id) => {
             const message = this.findMessageById(_id)
             if (!message) return
-            this.showForwardPanel = true
-            this.addmsgToForward(message)
+            if (!this.showForwardPanel) {
+                this.msgsToForward = [message]
+                this.showForwardPanel = true
+            } else {
+                this.addmsgToForward(message)
+            }
         })
     },
     beforeDestroy() {
@@ -1100,9 +1186,22 @@ export default {
             this.mouseSelecting = false
         }
         this.mouseSelectBounds = null
+        this.releaseAttachedObjectUrls()
         this.clearAudioSessions()
     },
     methods: {
+        scheduleDateRefresh() {
+            const now = new Date()
+            const nextDay = new Date(now)
+            nextDay.setHours(24, 0, 0, 100)
+            const delay = Math.max(nextDay.getTime() - now.getTime(), 1000)
+
+            this.dateRefreshTimer = this.lifecycleScope.timeout(() => {
+                this.dateRefreshTimer = null
+                this.dateRefreshKey = getCurrentDateKey()
+                this.scheduleDateRefresh()
+            }, delay)
+        },
         createAudioRecorder() {
             if (this.audioRecorder) return this.audioRecorder
 
@@ -1456,13 +1555,20 @@ export default {
             }
             this.focusTextarea()
         },
-        editLastOwnMessage() {
+        async editLastOwnMessage() {
             const ownMessages = this.messages.filter((message) => message.senderId === this.currentUserId)
             if (!ownMessages.length) return
 
             const lastMessage = ownMessages[ownMessages.length - 1]
-            if (lastMessage.file && isImageFile(lastMessage.file)) {
-                this.onPasteGif(lastMessage.file.url)
+            const orderedParts = getOrderedMessageParts(lastMessage)
+            const imageFiles = orderedParts
+                ? orderedParts.filter((part) => part.type === 'image').map((part) => part.file)
+                : (lastMessage.files || [lastMessage.file]).filter((file) => file && isImageFile(file))
+
+            if (imageFiles.length) {
+                for (const file of imageFiles) {
+                    await this.onPasteGif(file.url)
+                }
             } else if (lastMessage.file) {
                 return
             }
@@ -1475,13 +1581,88 @@ export default {
             })
             this.editAndResend = lastMessage._id
         },
+        createAudioSession(messageId) {
+            const session = {
+                audio: new Audio(),
+                mountedCount: 0,
+                releaseTimer: null,
+                eventHandlers: null,
+                disposed: false,
+                onMount: null,
+                onUnmount: null,
+            }
+
+            const scheduleRelease = () => this.scheduleAudioSessionRelease(messageId, session)
+            session.eventHandlers = {
+                play: () => this.cancelAudioSessionRelease(session),
+                pause: scheduleRelease,
+                ended: scheduleRelease,
+                error: scheduleRelease,
+            }
+            Object.entries(session.eventHandlers).forEach(([eventName, handler]) => {
+                session.audio.addEventListener(eventName, handler)
+            })
+
+            session.onMount = () => {
+                if (session.disposed) return
+                session.mountedCount++
+                this.cancelAudioSessionRelease(session)
+            }
+            session.onUnmount = () => {
+                if (session.disposed) return
+                session.mountedCount = Math.max(0, session.mountedCount - 1)
+                if (!session.mountedCount) this.scheduleAudioSessionRelease(messageId, session)
+            }
+
+            return session
+        },
+        isAudioSessionPlaying(session) {
+            const audio = session?.audio
+            return !!audio && !audio.paused && !audio.ended && !audio.error
+        },
+        cancelAudioSessionRelease(session) {
+            if (!session || session.releaseTimer === null || session.releaseTimer === undefined) return
+            this.lifecycleScope?.cancelTimeout(session.releaseTimer)
+            session.releaseTimer = null
+        },
+        scheduleAudioSessionRelease(messageId, session) {
+            if (session.disposed || session.mountedCount || session.releaseTimer !== null) return
+
+            const release = () => {
+                session.releaseTimer = null
+                if (session.disposed || session.mountedCount || this.isAudioSessionPlaying(session)) return
+                this.releaseAudioSession(messageId, session)
+            }
+            const timer = this.lifecycleScope?.timeout(release, 0)
+            if (timer !== null && timer !== undefined) session.releaseTimer = timer
+            else release()
+        },
+        disposeAudioSession(session) {
+            if (!session || session.disposed) return
+            session.disposed = true
+            this.cancelAudioSessionRelease(session)
+            if (session.eventHandlers) {
+                Object.entries(session.eventHandlers).forEach(([eventName, handler]) => {
+                    session.audio.removeEventListener(eventName, handler)
+                })
+                session.eventHandlers = null
+            }
+            this.resetAudioSession(session)
+            session.onMount = null
+            session.onUnmount = null
+            session.mountedCount = 0
+        },
+        releaseAudioSession(messageId, session) {
+            if (this.audioSessions[messageId] !== session) return
+            if (session.mountedCount || this.isAudioSessionPlaying(session)) return
+            this.disposeAudioSession(session)
+            this.$delete(this.audioSessions, messageId)
+        },
         getAudioSession(message) {
             if (!message || !message._id || !message.file || !isAudioFile(message.file)) return null
             if (message.file.name === 'decoding' || message.file.url === 'decoding') return null
             if (!this.audioSessions[message._id]) {
-                this.$set(this.audioSessions, message._id, {
-                    audio: new Audio(),
-                })
+                this.$set(this.audioSessions, message._id, this.createAudioSession(message._id))
             }
             return this.audioSessions[message._id]
         },
@@ -1493,10 +1674,10 @@ export default {
             audio.load()
         },
         clearAudioSessions() {
-            Object.values(this.audioSessions).forEach((session) => this.resetAudioSession(session))
+            Object.values(this.audioSessions).forEach((session) => this.disposeAudioSession(session))
             this.audioSessions = {}
         },
-        sendForward(target, name, multi = true, anonymous = false) {
+        sendForward(targetsOrId, nameOrMulti, multiArg = true, anonymousArg = false) {
             const isJSON = (str) => {
                 try {
                     if (typeof JSON.parse(str) == 'object') return true
@@ -1505,8 +1686,22 @@ export default {
             }
             if (this.msgsToForward.length <= 0) {
                 console.log('No Message Selected.')
-                return
+                return 0
             }
+            let targetList
+            let multi
+            let anonymous
+            if (Array.isArray(targetsOrId)) {
+                targetList = targetsOrId.filter((item) => item && typeof item.id === 'number')
+                multi = typeof nameOrMulti === 'boolean' ? nameOrMulti : true
+                anonymous = Boolean(multiArg)
+            } else {
+                targetList = [{ id: targetsOrId, name: nameOrMulti }]
+                multi = multiArg
+                anonymous = anonymousArg
+            }
+            if (!targetList.length) return 0
+
             const ForwardMessages = []
             const forwardedMessageIds = new Set()
             for (const message of this.msgsToForward || []) {
@@ -1515,7 +1710,6 @@ export default {
                 forwardedMessageIds.add(key)
                 ForwardMessages.push(message)
             }
-            const dm = target > 0
             const messagesToSend = []
             ForwardMessages.forEach((msg) => {
                 const singleMessage = {
@@ -1686,35 +1880,53 @@ export default {
                 }
             })
             const origin = parseInt(String(this.roomId))
-            this.$emit('start-chat', target, name)
+            for (const target of targetList) {
+                this.$emit('ensure-room', target.id, target.name)
+            }
 
             if (!multi) {
-                messagesToSend.forEach((msg, index) => {
-                    console.log(msg.message)
-                    this.lifecycleScope.timeout(
-                        () => {
+                let sendIndex = 0
+                for (const target of targetList) {
+                    for (const msg of messagesToSend) {
+                        const delay = ++sendIndex * 1000
+                        const content = JSON.stringify(msg.message)
+                        this.lifecycleScope.timeout(() => {
                             this.$emit('send-message', {
-                                roomId: target,
-                                content: JSON.stringify(msg.message),
+                                roomId: target.id,
+                                content,
                                 messageType: 'raw',
                             })
-                        },
-                        (index + 1) * 1000,
-                    )
-                })
-            } else {
-                if (origin < 0) {
-                    ipc.makeForward(messagesToSend, dm, -origin, target)
-                } else {
-                    ipc.makeForward(messagesToSend, dm, undefined, target)
+                        }, delay)
+                    }
                 }
+            } else {
+                targetList.forEach((target, index) => {
+                    const dm = target.id > 0
+                    const forwardOrigin = origin < 0 ? -origin : undefined
+                    const dispatch = () => ipc.makeForward(messagesToSend, dm, forwardOrigin, target.id)
+                    if (index === 0) {
+                        dispatch()
+                    } else {
+                        this.lifecycleScope.timeout(dispatch, index * 300)
+                    }
+                })
             }
             this.closeForwardPanel()
+            return targetList.length
         },
         closeForwardPanel() {
             this.showForwardPanel = false
             this.msgsToForward = []
+            this.$emit('forward-panel-closed')
             console.log('closeForwardPanel')
+        },
+        dissolveMessages(messageIds, onStarted) {
+            const ids = Array.isArray(messageIds) ? messageIds : [messageIds]
+            playMessageDissolve({
+                containerEl: this.$refs.scrollContainer,
+                messageIds: ids,
+                onStarted,
+            })
         },
         findMessageById(messageId) {
             const key = messageIdKey(messageId)
@@ -1750,15 +1962,36 @@ export default {
             console.log('delmsgToForward')
         },
         highlightMessage(messageId) {
-            // 高亮指定的消息
             const message = document.getElementById(messageId)
-            if (message) {
-                message.scrollIntoView({ behavior: 'smooth', block: 'center' })
-                message.parentElement.style = 'background: var(--chat-message-bg-color-reply)'
-                this.lifecycleScope.timeout(() => {
-                    message.parentElement.style = ''
-                }, 200)
+            if (message) this.showJumpTarget(message, true)
+        },
+        showJumpTarget(message, replySelection = false) {
+            const row = message.parentElement || message
+            if (!glassEnabled.value) {
+                if (replySelection) message.scrollIntoView({ behavior: 'smooth', block: 'center' })
+                else row.scrollIntoView()
+                row.style.background = 'var(--chat-message-bg-color-reply)'
+                this.lifecycleScope.timeout(
+                    () => {
+                        row.style.background = ''
+                    },
+                    replySelection ? 200 : 3000,
+                )
+                return
             }
+
+            if (this._jumpTarget) {
+                this.lifecycleScope.cancelTimeout(this._jumpTimer)
+                this._jumpTarget.classList.remove('vac-jump-target')
+            }
+            const smooth = replySelection && !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+            message.scrollIntoView({ behavior: smooth ? 'smooth' : 'instant', block: 'center' })
+            message.classList.add('vac-jump-target')
+            this._jumpTarget = message
+            this._jumpTimer = this.lifecycleScope.timeout(() => {
+                message.classList.remove('vac-jump-target')
+                this._jumpTarget = null
+            }, 3000)
         },
         scrollToMessage(messageId, autoLoad = false, isRetry = false) {
             this.cancelQueuedScrollToBottom()
@@ -1790,26 +2023,30 @@ export default {
                         const parsedA = Buffer.from(String(a), 'base64')
                         if (this.roomId < 0) {
                             // 群消息 ID 格式: | groupId(0) | senderId(4) | seq(8) | random(12) | time(16) | pktnum(20) |
-                            // 如果 senderId 或 time 为 0（milky 适配器），则跳过这些字段的比较
-                            const senderIdIsZero = parsedB.readUInt32BE(4) === 0
-                            const timeIsZero = parsedB.readUInt32BE(16) === 0
+                            // 如果任意一方的 senderId 或 time 为 0，或为 Milky ID（random=0），跳过对应字段以兼容跨协议与时间偏差
+                            const isMilkyA = parsedA.readUInt32BE(12) === 0
+                            const isMilkyB = parsedB.readUInt32BE(12) === 0
+                            const senderIdIsZero = parsedA.readUInt32BE(4) === 0 || parsedB.readUInt32BE(4) === 0
+                            const timeIsZero = parsedA.readUInt32BE(16) === 0 || parsedB.readUInt32BE(16) === 0
                             for (let i = 0; i <= 16; i += 4) {
                                 if (i === 12) continue // 跳过 random 字段
                                 if (i === 4 && senderIdIsZero) continue // senderId 为 0 时跳过
-                                if (i === 16 && timeIsZero) continue // time 为 0 时跳过
+                                if (i === 16 && (timeIsZero || isMilkyA || isMilkyB)) continue
                                 if (parsedA.readUInt32BE(i) !== parsedB.readUInt32BE(i)) return false
                             }
                             if (parsedA.readUInt8(20) !== parsedB.readUInt8(20)) return false
                         } else {
                             // 私聊消息 ID 格式: | peerId(0) | seq(4) | random(8) | time(12) | flag(16) |
-                            // 如果 time 为 0（milky 适配器），则跳过 time 字段的比较
-                            const timeIsZero = parsedB.readUInt32BE(12) === 0
+                            // Milky ID（random=0）可能携带 replyTime>0 或固定 flag=0，跳过 time 与 flag 严格比较
+                            const isMilkyA = parsedA.readUInt32BE(8) === 0
+                            const isMilkyB = parsedB.readUInt32BE(8) === 0
+                            const timeIsZero = parsedA.readUInt32BE(12) === 0 || parsedB.readUInt32BE(12) === 0
                             for (let i = 0; i <= 12; i += 4) {
                                 if (i === 8) continue // 跳过 random 字段
-                                if (i === 12 && timeIsZero) continue // time 为 0 时跳过
+                                if (i === 12 && (timeIsZero || isMilkyA || isMilkyB)) continue
                                 if (parsedA.readUInt32BE(i) !== parsedB.readUInt32BE(i)) return false
                             }
-                            if (parsedA.readUInt8(16) !== parsedB.readUInt8(16)) return false
+                            if (!isMilkyA && !isMilkyB && parsedA.readUInt8(16) !== parsedB.readUInt8(16)) return false
                         }
                         return true
                     } catch (e) {}
@@ -1817,12 +2054,7 @@ export default {
             }
             const message = document.getElementById(targetMessageId)
             if (message) {
-                const scrollTarget = message.parentElement || message
-                scrollTarget.scrollIntoView()
-                message.parentElement.style = 'background: var(--chat-message-bg-color-reply)'
-                this.lifecycleScope.timeout(() => {
-                    message.parentElement.style = ''
-                }, 3000)
+                this.showJumpTarget(message)
                 return true
             } else {
                 const index = this.messages.findIndex((e) => judgeSameMessage(e._id))
@@ -1841,14 +2073,7 @@ export default {
                     }
                     this.$nextTick(() => {
                         const el = document.getElementById(this.messages[index]._id)
-                        if (el) {
-                            const scrollTarget = el.parentElement || el
-                            scrollTarget.scrollIntoView()
-                            el.parentElement.style = 'background: var(--chat-message-bg-color-reply)'
-                            this.lifecycleScope.timeout(() => {
-                                el.parentElement.style = ''
-                            }, 3000)
-                        }
+                        if (el) this.showJumpTarget(el)
                     })
                     return true
                 }
@@ -1867,29 +2092,12 @@ export default {
             }
             return false
         },
-        onMediaLoad() {
-            let height = this.$refs.mediaFile.clientHeight
-            let width = 0
-            if (height < 30) {
-                height = 30
-                width = this.$refs.mediaFile.clientWidth
-            }
-            height -= 10
-            width = width || Math.floor((height * this.$refs.mediaFile.clientWidth) / this.$refs.mediaFile.clientHeight)
-            if (width < 30) width = 30
-
-            this.mediaDimensions = {
-                height: height,
-                width: width + 26,
-            }
-        },
         resetMessage(disableMobileFocus = null, editFile = null) {
             this.$emit('typing-message', null)
+            this.releaseAttachedObjectUrls()
 
             if (editFile) {
                 this.files = []
-                this.imageFiles = []
-                this.videoFiles = []
                 this.setMessageText('')
                 return
             }
@@ -1899,9 +2107,6 @@ export default {
             this.editedMessage = {}
             this.messageReply = null
             this.files = []
-            this.mediaDimensions = null
-            this.imageFiles = []
-            this.videoFiles = []
             this.emojiOpened = false
             this.editAndResend = false
             this.preventKeyboardFromClosing()
@@ -1916,8 +2121,8 @@ export default {
             if (!type) return
 
             const blob = await read[0].getType(type)
-            const url = URL.createObjectURL(blob)
-            this.imageFiles.push(url)
+            if (this._isBeingDestroyed || this._isDestroyed) return
+            const url = this.registerAttachedObjectUrl(URL.createObjectURL(blob))
             this.files.push({
                 name: '粘贴的图片',
                 type: type,
@@ -1926,19 +2131,65 @@ export default {
             })
             this.focusTextarea()
         },
+        registerAttachedObjectUrl(url) {
+            if (typeof url === 'string' && url.startsWith('blob:')) this.attachedObjectUrls.add(url)
+            return url
+        },
+        releaseAttachedObjectUrl(url) {
+            if (!this.attachedObjectUrls.has(url)) return
+            URL.revokeObjectURL(url)
+            this.attachedObjectUrls.delete(url)
+        },
+        releaseAttachedObjectUrls(urls = this.attachedObjectUrls) {
+            for (const url of urls) this.releaseAttachedObjectUrl(url)
+        },
         resetMediaFile() {
-            this.mediaDimensions = null
-            this.imageFiles = []
-            this.videoFiles = []
+            this.releaseAttachedObjectUrls()
             this.editedMessage.file = null
             this.files = []
             this.focusTextarea()
             this.scheduleTextareaResize()
         },
-        removeImage(idx) {
-            this.imageFiles.splice(idx, 1)
+        isAttachedImage(file) {
+            return Boolean(isImageFile(file))
+        },
+        isAttachedAudio(file) {
+            return Boolean(isAudioFile(file))
+        },
+        getAttachedFileName(file) {
+            return getFileDisplayName(file)
+        },
+        formatAttachedFileSize(size) {
+            return Number.isFinite(size) ? formatFileSize(size) : ''
+        },
+        getLocalFilePath(file) {
+            if (!file) return ''
+            if (file.path) return file.path
+            if (webUtils && webUtils.getPathForFile) {
+                try {
+                    return webUtils.getPathForFile(file) || ''
+                } catch (e) {
+                    console.error(e)
+                }
+            }
+            return ''
+        },
+        handleIncomingFiles(fileList) {
+            const incoming = Array.from(fileList || [])
+            if (!incoming.length) return
+            const hasLocalPath = incoming.some((file) => Boolean(this.getLocalFilePath(file)))
+            if (!hasLocalPath || !hasMediaCandidate(incoming)) {
+                this.onFileChange(incoming)
+                return
+            }
+            this.$emit('open-choose-file-type', incoming)
+        },
+        removeFile(idx) {
+            const file = this.files[idx]
+            this.releaseAttachedObjectUrl(file?.localUrl)
+            this.releaseAttachedObjectUrl(file?.url)
             this.files.splice(idx, 1)
-            if (!this.imageFiles.length && !this.files.length) {
+            if (!this.files.length) {
                 this.resetMediaFile()
             }
         },
@@ -1961,7 +2212,7 @@ export default {
         focusTextarea(disableMobileFocus) {
             if (detectMobile() && disableMobileFocus) return
             if (!this.$refs.roomTextarea) return
-            this.$refs.roomTextarea.focus()
+            this.$refs.roomTextarea.focus({ preventScroll: true })
         },
         preventKeyboardFromClosing() {
             if (this.keepKeyboardOpen) this.focusTextarea()
@@ -2141,14 +2392,6 @@ export default {
 
             if (message.file) {
                 this.files = [message.file]
-
-                if (isImageFile(message.file)) {
-                    this.imageFiles = [message.file.url]
-                    this.lifecycleScope.timeout(() => this.onMediaLoad(), 0)
-                } else if (isVideoFile(message.file)) {
-                    this.videoFiles = [message.file.url]
-                    this.lifecycleScope.timeout(() => this.onMediaLoad(), 50)
-                }
             }
 
             this.setMessageText(message.content)
@@ -2243,71 +2486,60 @@ export default {
             this.$refs.file.click()
         },
         async onFileChange(files, force = false) {
-            this.fileDialog = true
+            const incoming = Array.from(files || [])
+            if (!incoming.length) return
 
-            for (let i = 0; i < files.length; i++) {
-                const file = files[i]
-                let filePath = file.path
-                if (!filePath && webUtils && webUtils.getPathForFile) {
-                    console.log('Electron >= 32.0.0')
+            this.fileDialog = true
+            const skippedDirs = []
+
+            for (const file of incoming) {
+                const filePath = this.getLocalFilePath(file)
+                if (filePath) {
                     try {
-                        filePath = webUtils.getPathForFile(file)
+                        const stat = await fs.promises.stat(filePath)
+                        if (stat.isDirectory()) {
+                            skippedDirs.push(file.name || path.basename(filePath))
+                            continue
+                        }
                     } catch (e) {
-                        console.error(e)
+                        // 忽略 stat 异常，继续按文件处理
                     }
                 }
-                const typeIndex = file.name.lastIndexOf('.')
 
+                const { name, extension } = splitFileName(file.name || '')
+                const normalizedType = normalizeDroppedFileType(file.name || '', file.type || '', force)
                 const fileObj = {
-                    name: file.name.substring(0, typeIndex),
+                    name,
                     size: file.size,
-                    type: file.type,
-                    extension: file.name.substring(typeIndex + 1),
+                    type: normalizedType,
+                    extension,
                     path: filePath,
                 }
-                const extension = fileObj.extension.toLowerCase()
-                if (['slk', 'silk'].includes(extension)) {
-                    fileObj.type = 'audio/silk'
-                }
-                if (['amr'].includes(extension)) {
-                    fileObj.type = 'audio/amr'
-                }
-                if (['psd', 'svg'].includes(extension)) {
-                    fileObj.type = ''
-                }
-                if (force) fileObj.type = ''
 
                 const isImage = isImageFile(fileObj)
-                const isVideo = isVideoFile(fileObj)
                 const isAudio = isAudioFile(fileObj)
-                const fileURL = filePath || (isImage || isVideo || isAudio ? URL.createObjectURL(file) : '')
+
+                if (
+                    filePath &&
+                    !isImage &&
+                    this.files.some((existing) => existing.path === filePath && (existing.type || '') === fileObj.type)
+                ) {
+                    continue
+                }
+
+                const generatedObjectUrl = !filePath && (isImage || isAudio)
+                const fileURL = filePath || (generatedObjectUrl ? URL.createObjectURL(file) : '')
                 fileObj.localUrl = fileURL
 
                 // File 本身就是惰性 Blob。仅图片和音频在发送阶段需要读取内容；
                 // 普通文件与视频走路径上传，避免添加附件时把大文件完整读入渲染进程。
                 if (isImage || isAudio) fileObj.blob = file
+                if (generatedObjectUrl) this.registerAttachedObjectUrl(fileURL)
                 this.files.push(fileObj)
+            }
 
-                if (isImage) {
-                    this.imageFiles.push(fileURL)
-                } else if (isVideo) {
-                    this.resetMediaFile()
-                    this.files = [fileObj]
-                    this.videoFiles.push(fileURL)
-                    this.lifecycleScope.timeout(() => this.onMediaLoad(), 50)
-                    break
-                } else if (isAudio) {
-                    this.resetMediaFile()
-                    this.files = [fileObj]
-                    this.videoFiles.push(fileURL)
-                    this.lifecycleScope.timeout(() => this.onMediaLoad(), 50)
-                    break
-                } else {
-                    this.resetMediaFile()
-                    this.files = [fileObj]
-                    this.setMessageText(file.name)
-                    break
-                }
+            if (skippedDirs.length) {
+                this.$message.warning(`暂不支持直接发送文件夹，已跳过：${skippedDirs.join('、')}`)
             }
 
             this.lifecycleScope.timeout(() => {
@@ -2319,21 +2551,21 @@ export default {
             this.fileDialog = true
 
             const blobFile = await fetch(GifURL).then((res) => res.blob())
-            const fileURL = URL.createObjectURL(blobFile)
-            const typeIndex = GifURL.lastIndexOf('.')
+            if (this._isBeingDestroyed || this._isDestroyed) return
+            const fileURL = this.registerAttachedObjectUrl(URL.createObjectURL(blobFile))
+            const { name, extension } = splitFileName(GifURL)
 
             const fileObj = {
                 blob: blobFile,
-                name: GifURL.substring(0, typeIndex),
+                name,
                 size: blobFile.size,
                 type: blobFile.type,
-                extension: GifURL.substring(typeIndex + 1),
+                extension,
                 localUrl: fileURL,
                 path: GifURL,
             }
 
             this.files.push(fileObj)
-            this.imageFiles.push(fileURL)
             this.lifecycleScope.timeout(() => {
                 this.fileDialog = false
                 this.focusTextarea()
@@ -2345,6 +2577,31 @@ export default {
         textareaActionHandler() {
             this.$emit('textarea-action-handler', this.getMessageText())
         },
+        canReactToMessage(message) {
+            return this.canReactInRoom && !!message && !message.deleted && !message.hide && !message.system
+        },
+        pickMessageReaction(option) {
+            const message = this.reactionPickerMessage
+            this.reactionPicker = null
+            if (message) this.toggleMessageReaction(message, option)
+        },
+        async toggleMessageReaction(message, { id, type }) {
+            if (!this.canReactToMessage(message)) return
+            const roomId = this.room.roomId
+            const messageId = String(message._id)
+            const key = JSON.stringify([roomId, messageId, type, id])
+            if (this.sendingReactions.has(key)) return
+
+            const reaction = message.emoji_reactions?.find((item) => item.type === type && item.id === id)
+            this.sendingReactions.add(key)
+            try {
+                await ipc.setMessageReaction({ roomId, messageId, id, type, set: !reaction?.is_clicked })
+            } catch (error) {
+                this.$message.error(error.message)
+            } finally {
+                this.sendingReactions.delete(key)
+            }
+        },
         msgctx(e, message) {
             const _message = Object.assign({}, message)
             delete _message.__v_skip
@@ -2355,6 +2612,7 @@ export default {
                 _message,
                 sect,
                 this.$route.name === 'history-page' || this.$route.name === 'member-history-page',
+                this.canReactToMessage(message),
             )
         },
         avatarCtx(message, e) {
@@ -2533,10 +2791,14 @@ export default {
             this.mouseSelectBounds = [...container.querySelectorAll('.vac-message-box')]
                 .map((msgBox) => {
                     const msgCard = msgBox.querySelector('.vac-message-card')
-                    if (!msgCard) return null
+                    const messageItem = msgBox.closest('.vac-message-item')
+                    const messageIndex = messageItem ? Number(messageItem.dataset.messageIndex) : -1
+                    const message = Number.isInteger(messageIndex) ? this.messages[messageIndex] : null
+                    if (!msgCard || !message) return null
                     const { x, y, width, height } = msgCard.getBoundingClientRect()
                     return {
                         id: msgBox.id,
+                        message,
                         x1: x,
                         y1: y,
                         x2: x + width,
@@ -2560,9 +2822,10 @@ export default {
             el.style.height = ay2 - ay1 + 'px'
 
             if (this.mouseSelectBounds === null) this.refreshMouseSelectBounds()
-            const selectedIds = (this.mouseSelectBounds || [])
-                .filter((bound) => !(ax2 < bound.x1 || bound.x2 < ax1 || ay2 < bound.y1 || bound.y2 < ay1))
-                .map((bound) => bound.id)
+            const selectedBounds = (this.mouseSelectBounds || []).filter(
+                (bound) => !(ax2 < bound.x1 || bound.x2 < ax1 || ay2 < bound.y1 || bound.y2 < ay1),
+            )
+            const selectedIds = selectedBounds.map((bound) => bound.id)
             const currentIds = this.mouseSelectIds || []
             const selectionUnchanged =
                 selectedIds.length === currentIds.length && selectedIds.every((id, index) => id === currentIds[index])
@@ -2579,11 +2842,11 @@ export default {
                     nextForwardMessages.push(message)
                 }
             }
-            const messagesById = new Map(this.messages.map((message) => [messageIdKey(message._id), message]))
-            for (const id of selectedIds) {
-                const key = messageIdKey(id)
-                const message = messagesById.get(key)
-                if (message && !nextForwardIds.has(key)) {
+            for (const bound of selectedBounds) {
+                const message = bound.message
+                if (!message) continue
+                const key = messageIdKey(bound.id)
+                if (!nextForwardIds.has(key)) {
                     nextForwardIds.add(key)
                     nextForwardMessages.push(message)
                 }
@@ -2668,34 +2931,44 @@ export default {
         },
         async openMessageImage({ url, messageId, imageIndex }) {
             const messages = this.messages
+            const originalUrl = toQqImageOriginalUrl(url)
             const { singleImageMode } = await ipc.getSettings()
             if (singleImageMode || this.localImageViewerByDefault) {
-                ipcRenderer.send('openImage', url, this.localImageViewerByDefault)
+                ipcRenderer.send('openImage', originalUrl, this.localImageViewerByDefault)
                 return
             }
 
-            const images = []
-            for (const message of messages) {
-                if (message.files) {
-                    for (let index = 0; index < message.files.length; index++) {
-                        const file = message.files[index]
-                        if (file.type && file.type.startsWith('image')) {
-                            images.push(`${file.url}&message_id=${message._id}&img_index=${index}`)
-                        }
-                    }
-                } else if (message.file && message.file.type && message.file.type.startsWith('image')) {
-                    images.push(`${message.file.url}&message_id=${message._id}&img_index=0`)
-                }
-            }
-
-            const imageUrl = `${url}&message_id=${messageId}&img_index=${imageIndex}`
-            ipcRenderer.send('openImage', imageUrl, false, images)
+            const { targetUrl, urlList } = buildRoomViewerImageList(messages, {
+                url: originalUrl,
+                messageId,
+                imageIndex,
+            })
+            const numericRoomId = Number(this.roomId)
+            const historyContext =
+                this.canLoadImageHistory &&
+                !this.forwardResId &&
+                Number.isSafeInteger(numericRoomId) &&
+                numericRoomId !== 0
+                    ? createRoomViewerHistoryContext(numericRoomId, messages, {
+                          url: originalUrl,
+                          messageId,
+                          imageIndex,
+                      })
+                    : null
+            ipcRenderer.send('openImage', targetUrl, false, urlList, historyContext)
         },
     },
 }
 </script>
 
 <style lang="scss">
+.file-send-hint::before {
+    content: ' (';
+}
+.file-send-hint::after {
+    content: ')';
+}
+
 .quick-at-avatar {
     flex: 0 0 auto;
     margin-right: 5px;
@@ -2899,6 +3172,7 @@ export default {
 
 .vac-textarea {
     height: 20px;
+    min-height: 20px;
     width: 100%;
     max-height: 50vh;
     line-height: 20px;
@@ -2906,7 +3180,7 @@ export default {
     outline: 0;
     resize: none;
     border-radius: 20px;
-    padding: 12px 16px;
+    padding: 12px 16px 12px 12px;
     box-sizing: content-box;
     font-size: 16px;
     background: var(--chat-bg-color-input);
@@ -3014,13 +3288,6 @@ export default {
     }
 }
 
-.vac-media-container {
-    position: absolute;
-    max-width: 50%;
-    left: 16px;
-    top: 18px;
-}
-
 .vac-attached-images-bar {
     display: flex;
     align-items: center;
@@ -3090,93 +3357,68 @@ export default {
     }
 }
 
-.vac-attached-image-item:hover .vac-attached-image-remove {
+.vac-attached-image-item:hover .vac-attached-image-remove,
+.vac-attached-file-item:hover .vac-attached-image-remove {
     opacity: 1;
 }
 
-.vac-multi-images-preview {
-    display: none;
-}
-
-.vac-media-file {
-    display: flex;
-    justify-content: center;
-    flex-direction: column;
-    min-height: 30px;
-
-    img {
-        border-radius: 15px;
-        width: 100%;
-        max-width: 150px;
-        max-height: 100%;
-    }
-
-    video {
-        border-radius: 15px;
-        width: 100%;
-        max-width: 250px;
-        max-height: 100%;
-    }
-}
-
-.vac-icon-media {
-    position: absolute;
-    top: 6px;
-    left: 6px;
-    z-index: 10;
-
-    svg {
-        height: 20px;
-        width: 20px;
-        border-radius: 50%;
-    }
-
-    &:before {
-        content: ' ';
-        position: absolute;
-        width: 100%;
-        height: 100%;
-        background: rgba(0, 0, 0, 0.5);
-        border-radius: 50%;
-        z-index: -1;
-    }
-}
-
-.vac-file-container {
+.vac-attached-file-item {
+    position: relative;
+    flex-shrink: 0;
     display: flex;
     align-items: center;
-    width: calc(100% - 115px);
-    height: 20px;
-    padding: 12px 0;
-    box-sizing: content-box;
+    gap: 8px;
+    width: 172px;
+    height: 72px;
+    padding: 8px 10px;
+    box-sizing: border-box;
+    border-radius: 8px;
     background: var(--chat-bg-color-input);
-    border: var(--chat-border-style-input);
-    border-radius: 20px;
+    border: 1px solid var(--chat-border-style-color, rgba(0, 0, 0, 0.1));
+    color: var(--chat-color, #333);
 }
 
-.vac-file-container-edit {
-    width: calc(100% - 150px);
-}
-
-.vac-file-message-room {
-    max-width: 300px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-}
-
-.vac-icon-file-room {
+.vac-attached-file-icon {
+    flex-shrink: 0;
+    width: 28px;
+    height: 28px;
     display: flex;
-    margin: 0 8px 0 15px;
-}
-
-.vac-icon-remove {
-    margin: 0 8px;
+    align-items: center;
+    justify-content: center;
+    opacity: 0.85;
 
     svg {
-        height: 18px;
-        width: 18px;
+        width: 22px;
+        height: 22px;
+        fill: var(--chat-color, #333);
     }
+}
+
+.vac-attached-file-meta {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 4px;
+}
+
+.vac-attached-file-name {
+    font-size: 12px;
+    line-height: 1.3;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    word-break: break-all;
+}
+
+.vac-attached-file-size {
+    font-size: 11px;
+    line-height: 1.2;
+    color: var(--chat-color-timestamp, #888);
+    white-space: nowrap;
 }
 
 .vac-send-disabled,
@@ -3234,28 +3476,8 @@ export default {
         }
     }
 
-    .vac-media-container {
-        top: 10px;
-        left: 10px;
-    }
-
-    .vac-media-file {
-        img,
-        video {
-            transform: scale(0.97);
-        }
-    }
-
     .vac-room-footer {
         width: 100%;
-    }
-
-    .vac-file-container {
-        padding: 7px 0;
-
-        .icon-file {
-            margin-left: 10px;
-        }
     }
 
     .vac-icon-scroll {

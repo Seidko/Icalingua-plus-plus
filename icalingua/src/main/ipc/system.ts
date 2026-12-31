@@ -10,6 +10,7 @@ import getStaticPath from '../../utils/getStaticPath'
 import {
     getDatabaseUpgradeProgress,
     getMainWindow,
+    isAppLocked,
     setMainWindowTitleBarHidden,
     setZoomFactorForAllWindows,
     showAria2SettingsWindow,
@@ -17,16 +18,52 @@ import {
     showSetLockPasswordWindow,
     showSettingsWindow,
     sendToSettingsWindow,
+    sendToWindow,
 } from '../utils/windowManager'
 import { updateTrayIcon, updateTrayMenu } from '../utils/trayManager'
 import { showMakeForwardDebugWindow, updateAppMenu } from './menuManager'
 import { getDefaultDownloadPath } from './downloadManager'
 import openImage from './openImage'
+import { openVideo } from '../utils/videoWindows'
+import {
+    canSyncNotificationSettings,
+    canSyncStickers,
+    canUseNotifyMode,
+    getMsgNewURL,
+    setBridgeStickerSyncEnabled,
+    syncNotificationSettings,
+    syncStickersNow,
+} from './botAndStorage'
+import { refreshNoctalia } from '../utils/noctaliaServer'
+import { getEffectiveNotificationMode } from '../../utils/notificationMode'
 
 ipcMain.handle('getVersion', () => version.version)
 ipcMain.handle('getBuildInfo', () => ({ version: version.version, isProduction: version.isProduction }))
 ipcMain.handle('getDbUpgradeProgress', () => getDatabaseUpgradeProgress())
 ipcMain.handle('getSettings', () => getConfig())
+ipcMain.handle('openVideo', async (event, url: unknown, messageId: unknown) => {
+    if (isAppLocked()) return false
+
+    let freshUrl: string | undefined
+    if ((typeof messageId === 'string' && messageId.length) || typeof messageId === 'number') {
+        let timeout: NodeJS.Timeout
+        try {
+            freshUrl = await Promise.race([
+                getMsgNewURL(String(messageId)),
+                new Promise<undefined>((resolve) => {
+                    timeout = setTimeout(() => resolve(undefined), 5000)
+                }),
+            ])
+        } catch {
+            // The stored URL may still work if refreshing fails.
+        } finally {
+            clearTimeout(timeout)
+        }
+    }
+
+    if (isAppLocked() || event.sender.isDestroyed()) return false
+    return openVideo(freshUrl, url)
+})
 
 const chooseDefaultDownloadPath = (parentWindow?: BrowserWindow | null) => {
     const dialogParent = parentWindow && !parentWindow.isDestroyed() ? parentWindow : getMainWindow()
@@ -65,7 +102,9 @@ const SETTINGS_BOOLEAN_KEYS = new Set([
     'custom',
     'linkify',
     'hideChatImageByDefault',
+    'useChatImageThumbnail',
     'hideChatVideoByDefault',
+    'playChatVideoInNewWindow',
     'disableQLottie',
     'singleImageMode',
     'disableChatGroups',
@@ -84,17 +123,20 @@ const SETTINGS_BOOLEAN_KEYS = new Set([
     'fetchHistoryOnChatOpen',
     'fetchHistoryOnStart',
     'bridgeLocalDatabaseSync',
+    'bridgeStickerSync',
     'silentFetchHistory',
     'showAppMenu',
 ])
 const SETTINGS_KEYS = new Set([
     ...SETTINGS_BOOLEAN_KEYS,
     'theme',
+    'uiStyle',
     'zoomFactor',
     'keyToSendMessage',
     'clearRoomsBehavior',
     'optimizeMethod',
     'priority',
+    'notificationMode',
 ])
 const hasSetting = (patch: Record<string, any>, key: string) => Object.prototype.hasOwnProperty.call(patch, key)
 
@@ -116,6 +158,10 @@ ipcMain.handle('updateSettings', async (event, patch: Record<string, any>) => {
             if (typeof value !== 'boolean') continue
             ;(config as any)[key] = value
             changed.add(key)
+        } else if (key === 'uiStyle') {
+            if (value !== 'classic' && value !== 'glass') continue
+            config.uiStyle = value
+            changed.add(key)
         } else if (key === 'theme') {
             if (typeof value !== 'string' || !value) continue
             config.theme = value
@@ -129,6 +175,10 @@ ipcMain.handle('updateSettings', async (event, patch: Record<string, any>) => {
             const priority = Number(value)
             if (!Number.isInteger(priority) || priority < 1 || priority > 5) continue
             config.priority = priority as 1 | 2 | 3 | 4 | 5
+            changed.add(key)
+        } else if (key === 'notificationMode') {
+            if (value !== 'priority' && value !== 'qq') continue
+            config.notificationMode = value
             changed.add(key)
         } else if (key === 'keyToSendMessage') {
             if (!['Enter', 'CtrlEnter', 'ShiftEnter'].includes(value)) continue
@@ -153,7 +203,7 @@ ipcMain.handle('updateSettings', async (event, patch: Record<string, any>) => {
     if (!changed.size) return config
 
     saveConfigFile()
-    if (changed.has('theme')) {
+    if (changed.has('theme') || changed.has('uiStyle')) {
         if (config.theme === 'auto') themes.autoSetTheme()
         else themes.useTheme(config.theme)
     }
@@ -171,11 +221,20 @@ ipcMain.handle('updateSettings', async (event, patch: Record<string, any>) => {
         }
     }
     if (changed.has('priority')) ui.updatePriority(config.priority)
+    if (changed.has('notificationMode')) {
+        ui.updateNotificationMode(getEffectiveNotificationMode(config.notificationMode, canUseNotifyMode()))
+    }
     if (changed.has('keyToSendMessage')) ui.setKeyToSendMessage(config.keyToSendMessage)
     if (changed.has('clearRoomsBehavior')) ui.setClearRoomsBehavior(config.clearRoomsBehavior)
     if (changed.has('optimizeMethod')) ui.setOptimizeMethodSetting(config.optimizeMethod)
     if (changed.has('hideChatImageByDefault')) ui.setHideChatImageByDefault(config.hideChatImageByDefault)
+    if (changed.has('useChatImageThumbnail')) ui.setUseChatImageThumbnail(config.useChatImageThumbnail)
     if (changed.has('hideChatVideoByDefault')) ui.setHideChatVideoByDefault(config.hideChatVideoByDefault)
+    if (changed.has('playChatVideoInNewWindow')) {
+        for (const win of BrowserWindow.getAllWindows()) {
+            sendToWindow(win, 'setPlayChatVideoInNewWindow', config.playChatVideoInNewWindow)
+        }
+    }
     if (changed.has('disableChatGroups')) ui.setDisableChatGroupsSeeting(config.disableChatGroups)
     if (changed.has('disableChatGroupsRedPoint'))
         ui.setDisableChatGroupsRedPointSeeting(config.disableChatGroupsRedPoint)
@@ -191,6 +250,7 @@ ipcMain.handle('updateSettings', async (event, patch: Record<string, any>) => {
     await updateAppMenu()
     if (
         changed.has('priority') ||
+        changed.has('notificationMode') ||
         changed.has('disableNotification') ||
         changed.has('disableAtAll') ||
         changed.has('sortRoomsByPriority') ||
@@ -198,9 +258,30 @@ ipcMain.handle('updateSettings', async (event, patch: Record<string, any>) => {
     ) {
         await updateTrayMenu()
     }
-    if (changed.has('removeGroupNameEmotes')) await updateTrayIcon()
+    if (changed.has('priority') || changed.has('notificationMode') || changed.has('disableAtAll')) {
+        refreshNoctalia()
+    }
+    if (changed.has('removeGroupNameEmotes') || changed.has('priority') || changed.has('notificationMode')) {
+        await updateTrayIcon()
+    }
+    if (changed.has('bridgeStickerSync')) setBridgeStickerSyncEnabled(config.bridgeStickerSync)
     return config
 })
+
+ipcMain.handle('getNotificationStatus', () => {
+    const supportsNotifyMode = canUseNotifyMode()
+    return {
+        supportsNotifyMode,
+        supportsNotificationSync: canSyncNotificationSettings(),
+        effectiveMode: getEffectiveNotificationMode(getConfig().notificationMode, supportsNotifyMode),
+    }
+})
+ipcMain.handle('syncNotificationSettings', async () => await syncNotificationSettings())
+
+ipcMain.handle('getStickerSyncStatus', () => ({
+    supported: canSyncStickers(),
+}))
+ipcMain.handle('syncStickersNow', async () => await syncStickersNow())
 
 ipcMain.handle('chooseDownloadPath', (event) => {
     const senderWindow = BrowserWindow.fromWebContents(event.sender)

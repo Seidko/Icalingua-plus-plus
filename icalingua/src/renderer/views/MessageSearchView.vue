@@ -26,53 +26,69 @@
                 clearable
                 :disabled="loading"
                 :picker-options="datePickerOptions"
-                :append-to-body="false"
+                align="right"
+                popper-class="message-search-calendar"
                 @change="handleDateRangeChange"
             />
             <el-button type="primary" size="medium" @click="doSearch" :loading="loading">搜索</el-button>
         </div>
-        <div class="search-results" ref="resultsContainer" @scroll="handleScroll">
-            <div v-if="messages.length === 0 && searched && !loading && !searchError" class="empty-state">
-                <i class="el-icon-search"></i>
-                <p>未找到相关消息</p>
-            </div>
-            <div v-for="msg in messages" :key="resultKey(msg)" class="result-item">
-                <div class="result-avatar">
-                    <img :src="getAvatar(msg)" @error="handleAvatarError" />
-                </div>
-                <div class="result-content">
-                    <div class="result-header">
-                        <div class="result-identity">
-                            <span class="result-sender">{{ msg.username }}</span>
-                            <span v-if="isGlobalSearch" class="result-room" :title="getRoomName(msg)">
-                                <i :class="msg.roomId < 0 ? 'el-icon-chat-dot-square' : 'el-icon-user'"></i>
-                                {{ getRoomName(msg) }}
-                            </span>
-                        </div>
-                        <span class="result-time">{{ formatTime(msg.time) }}</span>
+        <VirtualList
+            class="search-results"
+            :items="messages"
+            :item-key="resultKey"
+            :estimated-item-height="100"
+            :reset-key="activeSearch"
+            :has-more="Boolean(activeSearch) && !noMore"
+            :loading="loading"
+            @end-reached="fetchResults"
+        >
+            <template #default="{ item: msg }">
+                <div class="result-item">
+                    <div class="result-avatar">
+                        <img :src="getAvatar(msg)" @error="handleAvatarError" />
                     </div>
-                    <div class="result-text" v-html="highlightKeyword(msg.content)"></div>
+                    <div class="result-content">
+                        <div class="result-header">
+                            <div class="result-identity">
+                                <span class="result-sender">{{ msg.username }}</span>
+                                <span v-if="isGlobalSearch" class="result-room" :title="getRoomName(msg)">
+                                    <i :class="msg.roomId < 0 ? 'el-icon-chat-dot-square' : 'el-icon-user'"></i>
+                                    {{ getRoomName(msg) }}
+                                </span>
+                            </div>
+                            <span class="result-time">{{ formatTime(msg.time) }}</span>
+                        </div>
+                        <div class="result-text" v-html="highlightKeyword(msg.content)"></div>
+                    </div>
+                    <div class="result-action">
+                        <el-button type="text" size="small" @click="jumpToMessage(msg)">
+                            <i class="el-icon-position"></i> 跳转
+                        </el-button>
+                    </div>
                 </div>
-                <div class="result-action">
-                    <el-button type="text" size="small" @click="jumpToMessage(msg)">
-                        <i class="el-icon-position"></i> 跳转
-                    </el-button>
+            </template>
+            <template #footer>
+                <div v-if="messages.length === 0 && searched && !loading && !searchError" class="empty-state">
+                    <i class="el-icon-search"></i>
+                    <p>未找到相关消息</p>
                 </div>
-            </div>
-            <div v-if="searchError" class="search-error">{{ searchError }}</div>
-            <div v-if="loading" class="loading-indicator"><i class="el-icon-loading"></i> 搜索中...</div>
-            <div v-if="noMore && messages.length > 0" class="no-more">没有更多结果了</div>
-        </div>
+                <div v-if="searchError" class="search-error">{{ searchError }}</div>
+                <div v-if="loading" class="loading-indicator"><i class="el-icon-loading"></i> 搜索中...</div>
+                <div v-if="noMore && messages.length > 0" class="no-more">没有更多结果了</div>
+            </template>
+        </VirtualList>
     </div>
 </template>
 
 <script>
 import ipc from '../utils/ipc'
+import VirtualList from '../components/VirtualList.vue'
 import { createRendererLifecycleScope } from '../utils/rendererLifecycleScope'
 import '../utils/themes'
 
 export default {
     name: 'MessageSearchView',
+    components: { VirtualList },
     data() {
         return {
             roomId: 0,
@@ -82,6 +98,7 @@ export default {
             keyword: '',
             dateRange: null,
             messages: [],
+            activeSearch: null,
             loading: false,
             noMore: false,
             searched: false,
@@ -94,6 +111,11 @@ export default {
         }
     },
     computed: {
+        highlightPattern() {
+            if (!this.activeSearch?.keyword) return null
+            const escapedKeyword = this.escapeHtml(this.activeSearch.keyword)
+            return new RegExp(escapedKeyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi')
+        },
         isGlobalSearch() {
             return this.roomId === 0
         },
@@ -116,6 +138,7 @@ export default {
         this.lifecycleScope = createRendererLifecycleScope()
         document.title = '搜索聊天记录'
         this.lifecycleScope.onIpc('initMessageSearch', (event, { roomId, roomName, senderId, senderName }) => {
+            this.clearResults()
             this.roomId = roomId
             this.roomName = roomName
             this.senderId = senderId ?? null
@@ -130,43 +153,56 @@ export default {
         async doSearch() {
             if (this.loading) return
             const keyword = this.keyword.trim()
-            if (!keyword && !this.hasSearchTimeRange()) return
-            this.messages = []
-            this.noMore = false
+            const { startTime, endTime } = this.getSearchTimeRange()
+            if (!keyword && startTime === undefined) return
+            this.clearResults()
+            this.activeSearch = { roomId: this.roomId, keyword, senderId: this.senderId, startTime, endTime }
             this.searched = true
-            this.searchError = ''
             await this.fetchResults()
         },
         async fetchResults() {
-            if (this.loading || this.noMore) return
-            const keyword = this.keyword.trim()
-            if (!keyword && !this.hasSearchTimeRange()) return
+            const search = this.activeSearch
+            if (!search || this.loading || this.noMore) return
+            const { roomId, keyword, senderId, startTime, endTime } = search
+            const offset = this.messages.length
+            const last = this.messages[offset - 1]
+            const cursorRoomId = roomId || Number(last?.roomId)
+            const cursorTime = Number(last?.time)
+            // SQL renders a missing stored timestamp as zero.
+            const pagination =
+                cursorTime !== 0 && Number.isFinite(cursorTime) && Number.isSafeInteger(cursorRoomId)
+                    ? { time: cursorTime, id: last._id, roomId: cursorRoomId, offset }
+                    : offset
             this.loading = true
             try {
-                const { startTime, endTime } = this.getSearchTimeRange()
                 const msgs = await ipc.searchMessages(
-                    this.roomId,
+                    roomId,
                     keyword,
-                    this.messages.length,
-                    this.hasSenderFilter ? this.senderId : undefined,
+                    pagination,
+                    senderId ?? undefined,
                     startTime,
                     endTime,
                 )
+                if (this.activeSearch !== search) return
                 if (msgs && msgs.length) {
-                    this.messages = [...this.messages, ...msgs]
+                    this.messages.push(...msgs)
                 }
                 if (!msgs || msgs.length < 20) {
                     this.noMore = true
                 }
             } catch (e) {
+                if (this.activeSearch !== search) return
                 console.error('Search failed:', e)
                 this.searchError = '搜索失败，请稍后重试'
                 this.noMore = true
+            } finally {
+                if (this.activeSearch === search) this.loading = false
             }
-            this.loading = false
         },
         clearResults() {
+            this.activeSearch = null
             this.messages = []
+            this.loading = false
             this.noMore = false
             this.searched = false
             this.searchError = ''
@@ -183,16 +219,6 @@ export default {
             end.setHours(23, 59, 59, 999)
             return { startTime: start.getTime(), endTime: end.getTime() }
         },
-        hasSearchTimeRange() {
-            const { startTime, endTime } = this.getSearchTimeRange()
-            return startTime !== undefined && endTime !== undefined
-        },
-        handleScroll(e) {
-            const { scrollTop, scrollHeight, clientHeight } = e.target
-            if (scrollHeight - scrollTop - clientHeight < 200) {
-                this.fetchResults()
-            }
-        },
         jumpToMessage(msg) {
             const targetRoomId = this.isGlobalSearch ? Number(msg.roomId) : this.roomId
             if (!targetRoomId) {
@@ -202,7 +228,7 @@ export default {
             ipc.gotoMessage(targetRoomId, String(msg._id))
         },
         resultKey(msg) {
-            return `${msg.roomId === undefined ? this.roomId : msg.roomId}:${msg._id}`
+            return `${msg.roomId ?? this.roomId}:${typeof msg._id}:${msg._id}`
         },
         getRoomName(msg) {
             if (msg._roomName) return msg._roomName
@@ -229,13 +255,8 @@ export default {
         },
         highlightKeyword(content) {
             const escapedContent = this.escapeHtml(content || '')
-            if (!this.keyword.trim()) return escapedContent
-            const escapedKeyword = this.escapeHtml(this.keyword.trim())
-            const pattern = escapedKeyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-            return escapedContent.replace(
-                new RegExp(pattern, 'gi'),
-                (match) => `<span class="highlight">${match}</span>`,
-            )
+            if (!this.highlightPattern) return escapedContent
+            return escapedContent.replace(this.highlightPattern, (match) => `<span class="highlight">${match}</span>`)
         },
         escapeHtml(value) {
             const entities = {
@@ -277,6 +298,7 @@ export default {
 
 .search-bar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     padding: 12px 16px;
     gap: 8px;
@@ -287,18 +309,29 @@ export default {
 
 .keyword-input {
     flex: 1;
-    min-width: 0;
+    min-width: min(140px, 100%);
 }
 
 .date-range-picker {
-    flex: 0 0 350px;
+    flex: 0 1 350px;
     width: 350px;
+    max-width: 100%;
+}
+
+@media (max-width: 680px) {
+    .keyword-input {
+        flex-basis: 100%;
+    }
+    .date-range-picker {
+        flex: 1 1 0;
+        min-width: 0;
+    }
 }
 
 .search-results {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
-    padding: 8px 0;
 }
 
 .result-item {
@@ -437,4 +470,33 @@ export default {
 
 <style lang="scss">
 @use '../components/vac-mod/styles/index.scss';
+
+// Element mounts the calendar under body, outside the clipped search surface.
+.el-date-range-picker.message-search-calendar {
+    box-sizing: border-box;
+    width: min(646px, calc(100vw - 128px));
+    .el-picker-panel__body-wrapper {
+        max-height: max(120px, calc(100vh - 142px));
+        overflow-y: auto;
+        border-radius: inherit;
+    }
+    .el-picker-panel__body {
+        min-width: 0;
+    }
+    @media (max-width: 680px) {
+        width: min(340px, calc(100vw - 40px));
+        .el-picker-panel__body-wrapper {
+            max-height: max(120px, calc(100vh - 184px));
+        }
+        .el-date-range-picker__content {
+            width: 100%;
+            padding: 8px 12px;
+            border: 0;
+        }
+    }
+    @media (max-width: 480px) {
+        inset-inline: 0 !important;
+        margin-inline: auto;
+    }
+}
 </style>

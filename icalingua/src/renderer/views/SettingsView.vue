@@ -98,6 +98,22 @@
                                 <p>选择适合当前环境的外观</p>
                             </div>
                         </div>
+                        <div class="setting-row">
+                            <div class="setting-copy">
+                                <strong>界面风格</strong>
+                                <span v-if="!builtInTheme">自定义主题使用自身样式</span>
+                            </div>
+                            <el-radio-group
+                                aria-label="界面风格"
+                                size="small"
+                                :value="builtInTheme ? settings.uiStyle : null"
+                                :disabled="!builtInTheme"
+                                @input="updateSetting('uiStyle', $event)"
+                            >
+                                <el-radio-button label="classic">CLASSIC</el-radio-button>
+                                <el-radio-button label="glass">GLASS</el-radio-button>
+                            </el-radio-group>
+                        </div>
                         <div class="theme-grid">
                             <button
                                 v-for="theme in themeOptions"
@@ -111,6 +127,7 @@
                                 <span>{{ themeLabel(theme) }}</span>
                             </button>
                         </div>
+                        <WallpaperSettings v-if="builtInTheme && settings.uiStyle === 'glass'" />
                     </div>
 
                     <div class="settings-card">
@@ -186,12 +203,32 @@
                         </div>
                         <div class="setting-row">
                             <div class="setting-copy">
+                                <strong>聊天图片默认加载缩略图</strong>
+                                <span>聊天界面和图片列表优先显示压缩后的预览图，点开大图后再加载原图</span>
+                            </div>
+                            <el-switch
+                                :value="settings.useChatImageThumbnail"
+                                @change="updateSetting('useChatImageThumbnail', $event)"
+                            />
+                        </div>
+                        <div class="setting-row">
+                            <div class="setting-copy">
                                 <strong>默认隐藏聊天视频</strong>
                                 <span>减少媒体较多的会话的流量消耗</span>
                             </div>
                             <el-switch
                                 :value="settings.hideChatVideoByDefault"
                                 @change="updateSetting('hideChatVideoByDefault', $event)"
+                            />
+                        </div>
+                        <div class="setting-row">
+                            <div class="setting-copy">
+                                <strong>在新窗口播放聊天视频</strong>
+                                <span>点击聊天消息里的播放按钮，在独立窗口观看视频</span>
+                            </div>
+                            <el-switch
+                                :value="settings.playChatVideoInNewWindow"
+                                @change="updateSetting('playChatVideoInNewWindow', $event)"
                             />
                         </div>
                         <div class="setting-row">
@@ -448,10 +485,30 @@
                             <span class="card-icon red"><i class="el-icon-bell"></i></span>
                             <div>
                                 <h3>通知策略</h3>
-                                <p>优先级越高，越容易被及时注意到</p>
+                                <p>
+                                    {{
+                                        effectiveNotificationMode === 'qq'
+                                            ? '使用类似 QQ 原生的单会话通知设置与群助手折叠'
+                                            : '优先级越高，越容易被及时注意到'
+                                    }}
+                                </p>
                             </div>
                         </div>
-                        <div class="setting-row priority-row">
+                        <div class="setting-row" v-if="notificationStatus.supportsNotifyMode">
+                            <div class="setting-copy">
+                                <strong>通知模式</strong>
+                                <span>选择按数值优先级过滤，或使用 QQ 原生通知设置与群助手</span>
+                            </div>
+                            <el-radio-group
+                                :value="effectiveNotificationMode"
+                                size="small"
+                                @input="updateSetting('notificationMode', $event)"
+                            >
+                                <el-radio-button label="priority">通知优先级</el-radio-button>
+                                <el-radio-button label="qq">QQ 原生通知</el-radio-button>
+                            </el-radio-group>
+                        </div>
+                        <div class="setting-row priority-row" v-if="effectiveNotificationMode === 'priority'">
                             <div class="setting-copy">
                                 <strong>通知优先级</strong>
                                 <span>大等于本优先级的会话会弹出消息通知</span>
@@ -466,7 +523,7 @@
                                 </el-radio-button>
                             </el-radio-group>
                         </div>
-                        <div class="setting-row">
+                        <div class="setting-row" v-if="effectiveNotificationMode === 'priority'">
                             <div class="setting-copy">
                                 <strong>按通知优先级排序会话</strong>
                                 <span>让高优先级的会话更容易被看到</span>
@@ -475,6 +532,23 @@
                                 :value="settings.sortRoomsByPriority"
                                 @change="updateSetting('sortRoomsByPriority', $event)"
                             />
+                        </div>
+                        <div
+                            class="setting-row"
+                            v-if="effectiveNotificationMode === 'qq' && notificationStatus.supportsNotificationSync"
+                        >
+                            <div class="setting-copy">
+                                <strong>同步 QQ 通知设置</strong>
+                                <span>从当前登录的 QQ 拉取群消息提醒、免打扰、群助手与屏蔽设置</span>
+                            </div>
+                            <el-button
+                                size="mini"
+                                plain
+                                :loading="syncingNotificationSettings"
+                                @click="syncNotificationSettings"
+                            >
+                                {{ syncingNotificationSettings ? '同步中...' : '立即同步' }}
+                            </el-button>
                         </div>
                         <div class="setting-row">
                             <div class="setting-copy">
@@ -497,7 +571,7 @@
                                 @change="updateSetting('disableAtAll', !$event)"
                             />
                         </div>
-                        <div class="setting-row">
+                        <div class="setting-row" v-if="effectiveNotificationMode === 'priority'">
                             <div class="setting-copy">
                                 <strong>通知优先级说明</strong>
                                 <span>查看通知优先级和提醒行为的说明图</span>
@@ -581,6 +655,26 @@
                                 :value="settings.bridgeLocalDatabaseSync"
                                 @change="updateSetting('bridgeLocalDatabaseSync', $event)"
                             />
+                        </div>
+                        <div class="setting-row" v-if="settings.adapter === 'socketIo'">
+                            <div class="setting-copy">
+                                <strong>通过 Bridge 同步表情包</strong>
+                                <span>开启后与 Bridge 双向同步本地表情目录</span>
+                            </div>
+                            <div class="path-actions">
+                                <el-button
+                                    v-if="settings.bridgeStickerSync && stickerSyncSupported"
+                                    size="small"
+                                    :disabled="syncingStickers"
+                                    @click="syncStickersNow"
+                                >
+                                    {{ syncingStickers ? '同步中...' : '立即同步' }}
+                                </el-button>
+                                <el-switch
+                                    :value="settings.bridgeStickerSync"
+                                    @change="updateSetting('bridgeStickerSync', $event)"
+                                />
+                            </div>
                         </div>
                     </div>
 
@@ -754,8 +848,23 @@
                         </div>
                     </div>
 
-                    <div class="action-grid" v-if="!isProduction">
+                    <div class="action-grid">
                         <button
+                            v-if="!isProduction"
+                            class="action-card"
+                            type="button"
+                            :disabled="!settings.debugmode || !canMigrateLegacyAt || migratingLegacyAt"
+                            @click="migrateLegacyAtMessages"
+                        >
+                            <span class="action-icon pink"><i class="el-icon-refresh"></i></span>
+                            <span class="action-copy">
+                                <strong>迁移旧版 @ 消息</strong>
+                                <small>{{ legacyAtMigrationHint }}</small>
+                            </span>
+                            <i class="el-icon-arrow-right"></i>
+                        </button>
+                        <button
+                            v-if="!isProduction"
                             class="action-card"
                             type="button"
                             :disabled="!settings.debugmode"
@@ -782,11 +891,14 @@
 
 <script>
 import ipc from '../utils/ipc'
+import WallpaperSettings from '../components/WallpaperSettings.vue'
 import * as themes from '../utils/themes'
 import { createRendererLifecycleScope } from '../utils/rendererLifecycleScope'
+import { getEffectiveNotificationMode } from '../../utils/notificationMode'
 
 export default {
     name: 'SettingsView',
+    components: { WallpaperSettings },
     data() {
         return {
             settings: {
@@ -803,6 +915,15 @@ export default {
             versionClickTimes: 0,
             versionClickTimer: null,
             debugModeEnabling: false,
+            canMigrateLegacyAt: false,
+            migratingLegacyAt: false,
+            stickerSyncSupported: false,
+            syncingStickers: false,
+            notificationStatus: {
+                supportsNotifyMode: false,
+                supportsNotificationSync: false,
+            },
+            syncingNotificationSettings: false,
             navigation: [
                 { id: 'general', label: '通用', description: '启动与操作', icon: 'el-icon-setting' },
                 { id: 'appearance', label: '界面', description: '主题与窗口', icon: 'el-icon-monitor' },
@@ -817,11 +938,20 @@ export default {
         }
     },
     computed: {
+        builtInTheme() {
+            return ['auto', 'light', 'dark'].includes(this.settings.theme)
+        },
         zoomOptions() {
             const options = [80, 90, 100, 110, 125, 150, 175, 200]
             const current = Number(this.settings.zoomFactor)
             if (Number.isFinite(current) && !options.includes(current)) options.push(current)
             return options.sort((a, b) => a - b)
+        },
+        effectiveNotificationMode() {
+            return getEffectiveNotificationMode(
+                this.settings.notificationMode,
+                this.notificationStatus.supportsNotifyMode,
+            )
         },
         adapterLabel() {
             const labels = {
@@ -846,19 +976,34 @@ export default {
         downloadPathLabel() {
             return this.settings.downloadPath || '跟随系统 Downloads 文件夹'
         },
+        legacyAtMigrationHint() {
+            if (this.migratingLegacyAt) return '正在迁移旧版 @ 消息...'
+            if (!this.settings.debugmode) return '开启调试模式后可用'
+            return this.canMigrateLegacyAt ? '将旧版 @ 标记迁移为当前格式' : '当前存储不可用或不支持迁移'
+        },
     },
     async created() {
         this.lifecycleScope = createRendererLifecycleScope()
         document.title = '设置中心'
-        const [settings, buildInfo, storePath] = await Promise.all([
-            ipc.getSettings(),
-            ipc.getBuildInfo(),
-            ipc.getStorePath(),
-        ])
+        const [settings, buildInfo, storePath, canMigrateLegacyAt, stickerSyncStatus, notificationStatus] =
+            await Promise.all([
+                ipc.getSettings(),
+                ipc.getBuildInfo(),
+                ipc.getStorePath(),
+                ipc.canMigrateLegacyAtMessages(),
+                ipc.getStickerSyncStatus(),
+                ipc.getNotificationStatus(),
+            ])
         this.settings = settings
         this.version = buildInfo.version
         this.isProduction = buildInfo.isProduction
         this.storePath = storePath
+        this.canMigrateLegacyAt = canMigrateLegacyAt
+        this.stickerSyncSupported = stickerSyncStatus?.supported === true
+        this.notificationStatus = {
+            supportsNotifyMode: notificationStatus?.supportsNotifyMode === true,
+            supportsNotificationSync: notificationStatus?.supportsNotificationSync === true,
+        }
         themes.$$DON_CALL$$fetchThemes(storePath)
         this.themeOptions = ['auto', ...themes.getThemeList()]
     },
@@ -872,6 +1017,22 @@ export default {
         this.lifecycleScope.onIpc('settings:lock-password-updated', (_, hasLockPassword) => {
             if (typeof hasLockPassword === 'boolean')
                 this.$set(this.settings, 'lockPassword', hasLockPassword ? 'configured' : '')
+        })
+        this.lifecycleScope.onIpc('dbUpgradeProgress', async (_, progress) => {
+            this.canMigrateLegacyAt = !progress?.active && (await ipc.canMigrateLegacyAtMessages())
+        })
+        this.lifecycleScope.onIpc('updateNotificationCapabilities', (_, caps) => {
+            if (caps && typeof caps === 'object') {
+                this.notificationStatus = {
+                    supportsNotifyMode: caps.supportsNotifyMode === true,
+                    supportsNotificationSync: caps.supportsNotificationSync === true,
+                }
+            }
+        })
+        this.lifecycleScope.onIpc('updateNotificationMode', (_, mode) => {
+            if (mode === 'priority' || mode === 'qq') {
+                this.$set(this.settings, 'notificationMode', mode)
+            }
         })
     },
     beforeDestroy() {
@@ -899,9 +1060,51 @@ export default {
             this.settings[key] = value
             try {
                 await ipc.updateSettings({ [key]: value })
+                if (key === 'bridgeStickerSync') {
+                    const status = await ipc.getStickerSyncStatus()
+                    this.stickerSyncSupported = status?.supported === true
+                }
             } catch (error) {
                 this.settings[key] = previous
                 this.$message.error('设置保存失败：' + (error.message || error))
+            }
+        },
+        async syncStickersNow() {
+            if (this.syncingStickers) return
+            this.syncingStickers = true
+            try {
+                const res = await ipc.syncStickersNow()
+                if (!res?.ok) {
+                    this.$message.error('表情包同步失败：' + (res?.error || '未知错误'))
+                } else {
+                    const parts = [
+                        res.uploaded ? `上传 ${res.uploaded}` : '',
+                        res.downloaded ? `下载 ${res.downloaded}` : '',
+                        res.deletedLocal ? `删除本地 ${res.deletedLocal}` : '',
+                        res.deletedRemote ? `删除远端 ${res.deletedRemote}` : '',
+                    ].filter(Boolean)
+                    this.$message.success(parts.length ? `表情包同步完成（${parts.join('，')}）` : '表情包已是最新')
+                }
+            } catch (error) {
+                this.$message.error('表情包同步失败：' + (error.message || error))
+            } finally {
+                this.syncingStickers = false
+            }
+        },
+        async syncNotificationSettings() {
+            if (this.syncingNotificationSettings) return
+            this.syncingNotificationSettings = true
+            try {
+                const res = await ipc.syncNotificationSettings()
+                if (!res?.ok) {
+                    this.$message.error('同步 QQ 通知设置失败：' + (res?.error || '未知错误'))
+                } else {
+                    this.$message.success(`已同步 QQ 通知设置（更新 ${res.syncedGroups ?? 0} 个群聊）`)
+                }
+            } catch (error) {
+                this.$message.error('同步 QQ 通知设置失败：' + (error.message || error))
+            } finally {
+                this.syncingNotificationSettings = false
             }
         },
         async handleVersionClick() {
@@ -966,6 +1169,34 @@ export default {
         async resetDownloadPath() {
             this.settings.downloadPath = ''
             await ipc.resetDownloadPath()
+        },
+        async migrateLegacyAtMessages() {
+            if (this.migratingLegacyAt || !this.settings.debugmode || !this.canMigrateLegacyAt) return
+
+            try {
+                await this.$confirm(
+                    '该迁移性能较差，需要扫描历史消息，可能耗时很久并明显占用 CPU 和磁盘资源，期间客户端可能出现卡顿。确定继续吗？',
+                    '性能警告',
+                    {
+                        confirmButtonText: '继续迁移',
+                        cancelButtonText: '取消',
+                        type: 'warning',
+                    },
+                )
+            } catch {
+                return
+            }
+
+            this.migratingLegacyAt = true
+            try {
+                await ipc.migrateLegacyAtMessages()
+                this.$message.success('旧版 @ 消息迁移完成')
+            } catch (error) {
+                this.$message.error('旧版 @ 消息迁移失败：' + (error.message || error))
+            } finally {
+                this.migratingLegacyAt = false
+                this.canMigrateLegacyAt = await ipc.canMigrateLegacyAtMessages()
+            }
         },
         async updateOptimizeMethod(method) {
             if (method === 'none') {
@@ -1444,31 +1675,10 @@ export default {
     min-height: 72px;
 }
 
-.priority-row :deep(.el-radio-group) {
-    display: flex;
-    flex: 0 0 auto;
-}
-
-.priority-row :deep(.el-radio-button__inner) {
-    min-width: 27px;
-    padding: 7px 8px;
-}
-
 .path-row {
     min-height: 72px;
     gap: 12px;
     border-top: 1px solid var(--settings-border);
-}
-
-.path-icon {
-    width: 34px;
-    height: 34px;
-    display: grid;
-    place-items: center;
-    flex: 0 0 auto;
-    border-radius: 9px;
-    color: #b17a0b;
-    background: rgba(177, 122, 11, 0.14);
 }
 
 .path-copy {
@@ -1651,66 +1861,24 @@ export default {
     font-size: 14px;
 }
 
-.settings-page :deep(.setting-row > .el-switch) {
-    width: 40px;
-    height: 20px;
-    flex: 0 0 40px;
-}
-
-.settings-page :deep(.setting-row > .el-switch .el-switch__core) {
-    width: 40px !important;
-    height: 20px;
-    border: 0;
-    border-radius: 10px;
+.settings-page ::v-deep .setting-row > .el-switch .el-switch__core {
+    border-color: transparent;
     background-color: rgba(127, 127, 127, 0.22);
-    transition: background-color 0.3s;
 }
 
-.settings-page :deep(.setting-row > .el-switch .el-switch__core::after) {
-    top: 2px;
-    left: 2px;
-    width: 16px;
-    height: 16px;
-    margin-left: 0;
+.settings-page ::v-deep .setting-row > .el-switch .el-switch__core::after {
     background-color: var(--settings-panel);
-    transition: left 0.3s;
 }
 
-.settings-page :deep(.setting-row > .el-switch.is-checked .el-switch__core::after) {
-    left: 22px;
-    margin-left: 0;
-}
-
-.settings-page :deep(.el-switch.is-checked .el-switch__core) {
+.settings-page ::v-deep .el-switch.is-checked .el-switch__core {
+    border-color: var(--settings-accent);
     background-color: var(--settings-accent);
 }
 
-.settings-page :deep(.el-select .el-input__inner),
-.settings-page :deep(.el-input__inner),
-.settings-page :deep(.el-textarea__inner) {
-    border-color: var(--settings-border);
-    color: var(--settings-text);
-    background: var(--settings-panel);
-}
-
-.settings-page :deep(.el-radio-button__inner) {
-    border-color: var(--settings-border);
-    color: var(--settings-muted);
-    background: var(--settings-panel);
-}
-
-.settings-page :deep(.el-radio-button:first-child .el-radio-button__inner) {
-    border-left-color: var(--settings-border);
-}
-
-.settings-page :deep(.el-radio-button__orig-radio:checked + .el-radio-button__inner) {
+.settings-page ::v-deep .el-radio-button__orig-radio:checked + .el-radio-button__inner {
     border-color: var(--settings-accent);
     color: #ffffff;
     background: var(--settings-accent);
     box-shadow: -1px 0 0 0 var(--settings-accent);
-}
-
-.settings-page :deep(.el-button--mini) {
-    padding: 7px 10px;
 }
 </style>

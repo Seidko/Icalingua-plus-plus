@@ -18,8 +18,10 @@ interface WorkerTarget {
 
 const sqlMethods = new Set([
     'connect',
+    'migrateLegacyAtMessages',
     'addRoom',
     'updateRoom',
+    'syncBridgeSnapshot',
     'removeRoom',
     'getAllRooms',
     'getRoom',
@@ -36,6 +38,7 @@ const sqlMethods = new Set([
     'addMessage',
     'updateMessage',
     'replaceMessage',
+    'removeMessages',
     'fetchMessages',
     'fetchMessagesBySender',
     'searchMessages',

@@ -1,7 +1,19 @@
 <template>
     <a @click="$emit('click')" @dblclick="$emit('dblclick')" @click.right="$emit('contextmenu', $event)">
-        <div class="root" :class="{ selected }">
+        <div
+            class="root chat-room-row"
+            :class="{
+                selected: selectable ? checked : selected,
+                'is-selectable': selectable,
+                'is-current-room': selectable && selected,
+            }"
+            :role="selectable ? 'checkbox' : undefined"
+            :aria-checked="selectable ? String(checked) : undefined"
+        >
             <div class="entry">
+                <span v-if="selectable" class="forward-check" :class="{ checked }" aria-hidden="true">
+                    <i v-if="checked" class="el-icon-check"></i>
+                </span>
                 <div class="left">
                     <el-badge value="@" :type="room.at === 'all' ? 'warning' : undefined" :hidden="!room.at">
                         <div class="avatar-container">
@@ -10,14 +22,22 @@
                                 class="sub-avatar"
                                 :size="20"
                                 :src="roomSubAvatar"
-                                v-if="room.users.length > 2 && room.lastMessage && room.lastMessage.userId"
+                                v-if="
+                                    !(selectable && checked) &&
+                                    room.users.length > 2 &&
+                                    room.lastMessage &&
+                                    room.lastMessage.userId
+                                "
                             />
+                            <span v-if="selectable && checked" class="avatar-check-badge" aria-hidden="true">
+                                <i class="el-icon-check"></i>
+                            </span>
                         </div>
                         <el-badge
                             class="avatar-only-unread"
                             :value="room.unreadCount"
-                            :type="room.priority < priority ? 'info' : undefined"
-                            v-show="room.unreadCount > 0"
+                            :type="isMuted ? 'info' : undefined"
+                            v-show="room.unreadCount > 0 && !isBlocked"
                         />
                     </el-badge>
                 </div>
@@ -26,7 +46,7 @@
                         <div class="name" :title="roomName">
                             {{ roomName }}
                         </div>
-                        <div class="icon" v-show="room.priority < priority">
+                        <div class="icon" v-show="isMuted" :title="isBlocked ? '已屏蔽群消息' : '消息免打扰'">
                             <i class="el-icon-close-notification"></i>
                         </div>
                         <div class="icon" v-show="room.index === 1">
@@ -36,13 +56,13 @@
                             {{ timestamp }}
                         </div>
                     </div>
-                    <div class="flex">
+                    <div class="flex" :class="{ 'has-preview': lastSender || (room.unreadCount && !isBlocked) }">
                         <div class="desc" :title="lastSender ? lastSender + ': ' + desc : desc">
                             <span v-if="lastSender" style="color: var(--panel-color-username)">{{ lastSender }}: </span>
                             {{ desc }}
                         </div>
-                        <div v-show="room.unreadCount !== 0">
-                            <el-badge :value="room.unreadCount" :type="room.priority < priority ? 'info' : undefined" />
+                        <div v-show="room.unreadCount !== 0 && !isBlocked">
+                            <el-badge :value="room.unreadCount" :type="isMuted ? 'info' : undefined" />
                         </div>
                     </div>
                 </div>
@@ -55,6 +75,7 @@
 import getAvatarUrl from '../../utils/getAvatarUrl'
 import removeGroupNameEmotes from '../../utils/removeGroupNameEmotes'
 import { spacingNotification } from '../../utils/panguSpacing'
+import { isRoomBlocked, isRoomMuted } from '../../utils/notificationMode'
 
 export default {
     name: 'RoomEntry',
@@ -62,10 +83,28 @@ export default {
         room: Object,
         selected: Boolean,
         priority: Number,
+        notificationMode: {
+            type: String,
+            default: 'priority',
+        },
         removeEmotes: Boolean,
         usePanguJs: Boolean,
+        selectable: {
+            type: Boolean,
+            default: false,
+        },
+        checked: {
+            type: Boolean,
+            default: false,
+        },
     },
     computed: {
+        isMuted() {
+            return isRoomMuted(this.room, this.notificationMode, this.priority)
+        },
+        isBlocked() {
+            return isRoomBlocked(this.room, this.notificationMode)
+        },
         desc() {
             const content = this.room.lastMessage.content
             return this.usePanguJs ? spacingNotification(content) : content
@@ -216,6 +255,64 @@ a {
 
 .avatar-container {
     position: relative;
+}
+
+.root.is-selectable {
+    cursor: pointer;
+}
+
+.forward-check {
+    flex: 0 0 18px;
+    width: 18px;
+    height: 18px;
+    margin-right: 10px;
+    border-radius: 50%;
+    border: 1.5px solid var(--panel-color-icon, #909399);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    font-size: 11px;
+    color: #fff;
+    transition:
+        background-color 0.15s ease,
+        border-color 0.15s ease;
+}
+
+.forward-check.checked {
+    background-color: var(--glass-accent, var(--chat-icon-color-file, #1976d2));
+    border-color: var(--glass-accent, var(--chat-icon-color-file, #1976d2));
+}
+
+.rooms-panel.avatar-only .forward-check {
+    display: none;
+}
+
+.avatar-check-badge {
+    display: none;
+}
+
+.rooms-panel.avatar-only .avatar-check-badge {
+    position: absolute;
+    bottom: -2px;
+    right: -2px;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background-color: var(--glass-accent, var(--chat-icon-color-file, #1976d2));
+    color: #fff;
+    border: 2px solid var(--panel-background, #fff);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 10px;
+    box-sizing: border-box;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .forward-check {
+        transition: none;
+    }
 }
 
 .sub-avatar {

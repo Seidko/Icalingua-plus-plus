@@ -5,12 +5,21 @@ import path from 'path'
 import querystring from 'querystring'
 import getStaticPath from '../../utils/getStaticPath'
 import ui from '../utils/ui'
+import { getStickerGroups, getStickersDir } from '../utils/stickerGroups'
 import md5 from 'md5'
 import { newIcalinguaWindow } from '../../utils/IcalinguaWindow'
+import { registerImageViewerTheme } from '../utils/themes'
 import { getMainWindowScreen } from '../utils/windowManager'
 import { toInteger } from 'lodash'
 import { ensureWinSizeMinimum, getConfig, IMAGE_VIEWER_MIN_SIZE, saveConfigFile } from '../utils/configManager'
 import { download, downloadImage2Open, getImageExt } from './downloadManager'
+import { fetchImageMessages } from './botAndStorage'
+import {
+    createViewerHistorySession,
+    ImageViewerHistoryContext,
+    loadOlderViewerImagesPage,
+    ViewerHistorySession,
+} from '../../utils/imageViewerHistory'
 
 let viewer = ''
 const VIEWERS = ['gwenview', 'eog', 'eom', 'ristretto', 'okular', 'gimp', 'xdg-open', 'open']
@@ -40,7 +49,14 @@ if (!viewer) {
 }
 
 const builtinViewers = new Map<string, BrowserWindow>()
-const openImage = (url: string, external: boolean = false, urlList: Array<string> = []) => {
+const viewerHistorySessions = new Map<number, ViewerHistorySession>()
+
+const openImage = (
+    url: string,
+    external: boolean = false,
+    urlList: Array<string> = [],
+    historyContext?: ImageViewerHistoryContext,
+) => {
     if (!external) {
         const urlMd5 = md5(url)
         if (builtinViewers.get(urlMd5)) {
@@ -82,6 +98,7 @@ const openImage = (url: string, external: boolean = false, urlList: Array<string
             if (imageViewerSize.max) {
                 viewerWindow.maximize()
             }
+            registerImageViewerTheme(viewerWindow)
             viewerWindow.loadURL(
                 'file://' + path.join(getStaticPath(), 'imgView.html') + '?' + querystring.stringify({ url }),
             )
@@ -99,29 +116,44 @@ const openImage = (url: string, external: boolean = false, urlList: Array<string
                 ensureWinSizeMinimum(getConfig().imageViewerSize, IMAGE_VIEWER_MIN_SIZE)
                 saveConfigFile()
             })
-            if (urlList.length > 1 && !getConfig().singleImageMode) {
-                viewerWindow.webContents.on('did-finish-load', () => {
-                    viewerWindow.webContents.executeJavaScript(`window.imgs = ${JSON.stringify(urlList)};`)
-                    viewerWindow.webContents.executeJavaScript(
-                        `window.disableTouchPad = ${getConfig().disableImgViewTouchPad};`,
-                    )
-                })
-            } else {
+            const hasHistory = Boolean(
+                historyContext &&
+                Number.isSafeInteger(historyContext.roomId) &&
+                historyContext.roomId !== 0 &&
+                !getConfig().singleImageMode,
+            )
+            const enableGalleryNav = !getConfig().singleImageMode && (urlList.length > 1 || hasHistory)
+            const imgs = enableGalleryNav ? (urlList.length > 0 ? urlList : [url]) : [url]
+            if (!enableGalleryNav) {
                 viewerWindow.on('closed', () => builtinViewers.delete(urlMd5))
                 builtinViewers.set(urlMd5, viewerWindow)
-                viewerWindow.webContents.on('did-finish-load', () => {
-                    viewerWindow.webContents.executeJavaScript(
-                        `window.imgs = ${JSON.stringify([url])};` +
-                            `document.getElementById('BAR').style['min-width'] = '380px';` +
-                            `document.getElementById('BAR_TABLE').style['min-width'] = '360px';` +
-                            `document.getElementById('prev').parentElement.style['display'] = 'none';` +
-                            `document.getElementById('next').parentElement.style['display'] = 'none';`,
-                    )
-                    viewerWindow.webContents.executeJavaScript(
-                        `window.disableTouchPad = ${getConfig().disableImgViewTouchPad};`,
-                    )
-                })
             }
+            const wcId = viewerWindow.webContents.id
+            if (hasHistory) {
+                viewerWindow.on('closed', () => viewerHistorySessions.delete(wcId))
+            }
+            viewerWindow.webContents.on('did-finish-load', () => {
+                if (hasHistory) {
+                    viewerHistorySessions.set(wcId, createViewerHistorySession(historyContext, imgs))
+                }
+                viewerWindow.webContents.send('imageViewer:init', {
+                    url,
+                    imgs,
+                    disableTouchPad: getConfig().disableImgViewTouchPad,
+                    enableGalleryNav,
+                    history: hasHistory
+                        ? {
+                              enabled: true,
+                              olderDirection: historyContext.olderDirection,
+                              hasMore: true,
+                          }
+                        : {
+                              enabled: false,
+                              olderDirection: null,
+                              hasMore: false,
+                          },
+                })
+            })
         }
     } else if (viewer) {
         execFile(viewer, [url])
@@ -131,26 +163,32 @@ const openImage = (url: string, external: boolean = false, urlList: Array<string
         ui.messageError('找不到可用的本地查看器')
     }
 }
-ipcMain.on('openImage', (e, url: string, external: boolean = false, urlList: Array<string> = []) =>
-    openImage(url, external, urlList),
+ipcMain.on(
+    'openImage',
+    (
+        e,
+        url: string,
+        external: boolean = false,
+        urlList: Array<string> = [],
+        historyContext?: ImageViewerHistoryContext,
+    ) => openImage(url, external, urlList, historyContext),
 )
+ipcMain.handle('imageViewer:loadOlderImages', async (e) => {
+    const session = viewerHistorySessions.get(e.sender.id)
+    if (!session) {
+        return { urls: [], hasMore: false, reachedScanLimit: false }
+    }
+    try {
+        return await loadOlderViewerImagesPage(session, fetchImageMessages)
+    } catch (err) {
+        console.error('图片查看器加载更早聊天图片失败:', err)
+        return { urls: [], hasMore: session.hasMore, reachedScanLimit: false, error: true }
+    }
+})
 ipcMain.on('saveSticker', async (e, url: string) => {
     const { Menu } = require('electron') as typeof import('electron')
-    const fs = require('fs') as typeof import('fs')
-    const stickersDir = path.join(app.getPath('userData'), 'stickers')
-    let subdirs: string[] = []
-    try {
-        subdirs = fs
-            .readdirSync(stickersDir)
-            .filter((i: string) => {
-                try {
-                    return fs.statSync(path.join(stickersDir, i)).isDirectory()
-                } catch {
-                    return false
-                }
-            })
-            .sort()
-    } catch {}
+    const stickersDir = getStickersDir()
+    const subdirs = getStickerGroups()
     const items: Electron.MenuItemConstructorOptions[] = [
         {
             label: '默认',

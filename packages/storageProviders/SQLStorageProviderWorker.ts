@@ -2,7 +2,7 @@ import ChatGroup from '@icalingua/types/ChatGroup'
 import DatabaseUpgradeProgress from '@icalingua/types/DatabaseUpgradeProgress'
 import IgnoreChatInfo from '@icalingua/types/IgnoreChatInfo'
 import Message from '@icalingua/types/Message'
-import MessagePageOptions from '@icalingua/types/MessagePage'
+import MessagePageOptions, { MessagePagination, MessageSearchPagination } from '@icalingua/types/MessagePage'
 import Room from '@icalingua/types/Room'
 import StorageProvider from '@icalingua/types/StorageProvider'
 import DBWorkerClient from './DBWorkerClient'
@@ -10,7 +10,6 @@ import { DBWorkerTargetKind, deserializeDBWorkerError, SerializedDBWorkerError }
 
 interface SQLiteOpt {
     dataPath: string
-    searchDataPath?: string
 }
 
 export interface DBWorkerClientLike {
@@ -87,12 +86,23 @@ export default class SQLStorageProviderWorker implements StorageProvider {
         await this.enqueueWrite<void>('connect')
     }
 
+    async migrateLegacyAtMessages(): Promise<void> {
+        // Wait for pending writes, then let the same writer handle other calls between migration batches.
+        await this.writeTail
+        if (this.closed) return
+        await this.callWriter<void>('migrateLegacyAtMessages')
+    }
+
     async addRoom(room: Room): Promise<any> {
         return this.enqueueWrite('addRoom', [room])
     }
 
     async updateRoom(roomId: number, room: Partial<Room>): Promise<any> {
         return this.enqueueWrite('updateRoom', [roomId, room])
+    }
+
+    async syncBridgeSnapshot(snapshot: { rooms?: Room[]; chatGroups?: ChatGroup[] }): Promise<void> {
+        await this.enqueueWrite<void>('syncBridgeSnapshot', [snapshot])
     }
 
     async removeRoom(roomId: number): Promise<any> {
@@ -159,18 +169,36 @@ export default class SQLStorageProviderWorker implements StorageProvider {
         return this.enqueueWrite('replaceMessage', [roomId, messageId, message])
     }
 
+    async removeMessages(roomId: number, messageIds: (string | number)[]): Promise<string[]> {
+        return (await this.enqueueWrite<string[]>('removeMessages', [roomId, messageIds])) || []
+    }
+
     async fetchMessages(roomId: number, options: MessagePageOptions, limit: number): Promise<Message[]> {
         return (await this.enqueueRead<Message[]>('fetchMessages', [roomId, options, limit])) || []
     }
 
-    async fetchMessagesBySender(roomId: number, senderId: string, skip: number, limit: number): Promise<Message[]> {
-        return (await this.enqueueRead<Message[]>('fetchMessagesBySender', [roomId, senderId, skip, limit])) || []
+    async fetchMessagesBySender(
+        roomId: number,
+        senderId: string,
+        pagination: MessagePagination,
+        limit: number,
+        snapshotTime?: number,
+    ): Promise<Message[]> {
+        return (
+            (await this.enqueueRead<Message[]>('fetchMessagesBySender', [
+                roomId,
+                senderId,
+                pagination,
+                limit,
+                snapshotTime,
+            ])) || []
+        )
     }
 
     async searchMessages(
         roomId: number,
         keyword: string,
-        skip: number,
+        pagination: MessageSearchPagination,
         limit: number,
         senderId?: string,
         startTime?: number,
@@ -180,7 +208,7 @@ export default class SQLStorageProviderWorker implements StorageProvider {
             (await this.enqueueRead<Message[]>('searchMessages', [
                 roomId,
                 keyword,
-                skip,
+                pagination,
                 limit,
                 senderId,
                 startTime,
@@ -189,8 +217,13 @@ export default class SQLStorageProviderWorker implements StorageProvider {
         )
     }
 
-    async fetchImageMessages(roomId: number, skip: number, limit: number, endTime?: number): Promise<Message[]> {
-        return (await this.enqueueRead<Message[]>('fetchImageMessages', [roomId, skip, limit, endTime])) || []
+    async fetchImageMessages(
+        roomId: number,
+        pagination: MessagePagination,
+        limit: number,
+        endTime?: number,
+    ): Promise<Message[]> {
+        return (await this.enqueueRead<Message[]>('fetchImageMessages', [roomId, pagination, limit, endTime])) || []
     }
 
     async getMessage(roomId: number, messageId: string): Promise<Message> {

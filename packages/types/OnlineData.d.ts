@@ -6,5 +6,9 @@ type OnlineData = {
     sysInfo?: string
     updateCheck?: 'ask' | boolean
     bkn?: number
+    canSearchEmoticons?: boolean
+    canSetMessageReaction?: boolean
+    canMigrateLegacyAtMessages?: boolean
+    canUseFlashTransfer?: boolean
 }
 export default OnlineData

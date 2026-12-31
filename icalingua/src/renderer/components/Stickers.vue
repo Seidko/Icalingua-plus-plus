@@ -1,5 +1,5 @@
 <template>
-    <div class="bg" :class="{ 'bg-bottom': bottomMode }" ondragstart="return false">
+    <div class="bg chat-stickers" :class="{ 'bg-bottom': bottomMode }" ondragstart="return false">
         <div class="head" :class="{ 'head-compact': bottomMode }">
             <div class="title">
                 <a @click="setPanel('stickers')" :class="{ selected: panel === 'stickers' }">Stickers</a>
@@ -174,10 +174,14 @@
         <div class="emoji-panel" v-show="panel === 'emojis'">
             <VEmojiPicker @select="$emit('selectEmoji', $event)" />
         </div>
+        <MarketEmoticonDialog ref="marketEmoticons" @send="$emit('send', $event)" />
+        <StickerSearchDialog ref="stickerSearch" @send="$emit('send', $event)" />
     </div>
 </template>
 
 <script>
+import MarketEmoticonDialog from './MarketEmoticonDialog.vue'
+import StickerSearchDialog from './StickerSearchDialog.vue'
 import { VEmojiPicker } from 'v-emoji-picker'
 import { shell } from 'electron'
 import ipc from '../utils/ipc'
@@ -230,7 +234,7 @@ const RECENTS = {
 
 export default {
     name: 'Stickers',
-    components: { VEmojiPicker },
+    components: { VEmojiPicker, StickerSearchDialog, MarketEmoticonDialog },
     computed: {
         stickerGridRows() {
             return this.stickerGridColumns > 0 ? Math.ceil(this.pics.length / this.stickerGridColumns) : 0
@@ -369,6 +373,12 @@ export default {
     },
     async created() {
         this.lifecycleScope = createRendererLifecycleScope()
+        this.lifecycleScope.onIpc('openMarketEmoticons', () => {
+            this.$refs.marketEmoticons?.open()
+        })
+        this.lifecycleScope.onIpc('openStickerSearch', () => {
+            this.$refs.stickerSearch?.open()
+        })
         this.DEFAULT_CATEGORY = DEFAULT_CATEGORY
         this.RECENT_CATEGORY = RECENT_CATEGORY
         this.face_dir = path.join(getStaticPath(), 'face/')
@@ -419,7 +429,6 @@ export default {
             await fs.promises.mkdir(this.preview_dir)
         }
         const updateDefaultDir = async () => {
-            if (this.current_dir != DEFAULT_CATEGORY) return
             /** @type {[string, fs.Stats][]} */
             let fileAndStats
             try {
@@ -432,10 +441,30 @@ export default {
                 console.error('Failed to update sticker dir', DEFAULT_CATEGORY, err)
                 return
             }
-            this.subdirs = fileAndStats
+            const subdirs = fileAndStats
                 .filter(([_, stat]) => stat.isDirectory())
                 .map(([i, _]) => i)
                 .sort()
+            this.subdirs = subdirs
+
+            // 清理已经删除的分类监听，避免同名分类重新创建后无法重新监听。
+            for (const dir of Object.keys(this.watchedPath)) {
+                if (!subdirs.includes(dir)) {
+                    this.watchedPath[dir]?.close()
+                    delete this.watchedPath[dir]
+                }
+            }
+
+            // 删除当前分类后回到 Default，避免继续显示已经不存在目录中的表情。
+            if (
+                this.current_dir !== DEFAULT_CATEGORY &&
+                this.current_dir !== RECENT_CATEGORY &&
+                !subdirs.includes(this.current_dir)
+            ) {
+                this.current_dir = DEFAULT_CATEGORY
+            }
+            if (this.current_dir != DEFAULT_CATEGORY) return
+
             if (!this.descSortStickersByTime) {
                 this.pics = fileAndStats.filter(([_, stat]) => stat.isFile()).map(([i, _]) => i)
             } else {

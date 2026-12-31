@@ -3,29 +3,39 @@ import Message from '@icalingua/types/Message'
 import OnlineData from '@icalingua/types/OnlineData'
 import Room from '@icalingua/types/Room'
 import ChatGroup from '@icalingua/types/ChatGroup'
-import { ipcMain } from 'electron'
+import { BrowserWindow, ipcMain } from 'electron'
 import { updateAppMenu } from '../ipc/menuManager'
 import { getConfig } from './configManager'
 import { updateTrayIcon } from './trayManager'
 import {
+    recordWindowActivityByWebContents,
     sendToMainWindow,
     sendToRequestWindow,
     sendToChatWindow,
+    sendToSettingsWindow,
     isRoomInChatWindow,
     sendToAllChatWindows,
+    sendToWindow,
 } from './windowManager'
 import removeGroupNameEmotes from '../../utils/removeGroupNameEmotes'
+import { getEffectiveNotificationMode, NotificationMode, shouldIncludeUnreadRoom } from '../../utils/notificationMode'
 
 let selectedRoomId = 0
 let selectedRoomName = ''
-ipcMain.on('setSelectedRoom', (_, id: number, name: string) => {
+let supportsNotifyMode = getConfig().adapter === 'oicq'
+const unreadRooms = new Map<number, Room>()
+const readState = { unreadCount: 0, at: false, atMessageId: null }
+let roomChangesDuringLoad: Map<number, Room | typeof readState>
+
+ipcMain.on('setSelectedRoom', (event, id: number, name: string) => {
     selectedRoomId = id
     selectedRoomName = name
+    if (id !== 0) recordWindowActivityByWebContents(event.sender, { triggerResume: false })
     updateAppMenu()
-    if (id === 0) updateTrayIcon()
+    void updateTrayIcon()
 })
 
-export default {
+const ui = {
     openGroupMemberPanel(shown: boolean, gin: number = 0) {
         sendToMainWindow('openGroupMemberPanel', { shown, gin })
     },
@@ -88,6 +98,14 @@ export default {
         sendToMainWindow('messageSuccess', string)
     },
     updateRoom(room: Room) {
+        const snapshot = { ...room }
+        roomChangesDuringLoad?.set(room.roomId, snapshot)
+        if (room.unreadCount > 0) {
+            unreadRooms.set(room.roomId, snapshot)
+            void updateTrayIcon()
+        } else if (unreadRooms.delete(room.roomId)) {
+            void updateTrayIcon()
+        }
         sendToMainWindow('updateRoom', room)
     },
     setShutUp(isShutUp: boolean, roomId?: number) {
@@ -118,6 +136,18 @@ export default {
         } else {
             // 如果没有提供 roomId，则尝试在所有独立窗口中删除
             sendToAllChatWindows('deleteMessage', messageId)
+        }
+    },
+    removeMessages(roomId: number, messageIds: (string | number)[]) {
+        const normalizedIds = Array.from(
+            new Set((messageIds || []).filter((id) => id !== undefined && id !== null && String(id) !== '')),
+        )
+        if (!normalizedIds.length) return
+        sendToMainWindow('removeMessages', { roomId, messageIds: normalizedIds })
+        if (roomId && isRoomInChatWindow(roomId)) {
+            sendToChatWindow(roomId, 'removeMessages', { roomId, messageIds: normalizedIds })
+        } else {
+            sendToAllChatWindows('removeMessages', { roomId, messageIds: normalizedIds })
         }
     },
     hideMessage(messageId: string | number, roomId?: number) {
@@ -152,10 +182,62 @@ export default {
         sendToMainWindow('clearCurrentRoomUnread')
     },
     clearRoomUnread(roomId: number) {
+        if (roomChangesDuringLoad) {
+            const previous = roomChangesDuringLoad.get(roomId)
+            roomChangesDuringLoad.set(roomId, { ...previous, ...readState })
+        }
+        if (unreadRooms.delete(roomId)) void updateTrayIcon()
         sendToMainWindow('clearRoomUnread', roomId)
     },
     setAllRooms(rooms: Room[]) {
+        unreadRooms.clear()
+        for (const room of rooms) {
+            if (room.unreadCount > 0) unreadRooms.set(room.roomId, { ...room })
+        }
         sendToMainWindow('setAllRooms', rooms)
+        void updateTrayIcon()
+    },
+    async loadAllRooms(load: () => Promise<Room[]>): Promise<void> {
+        const changes = new Map<number, Room | typeof readState>()
+        roomChangesDuringLoad = changes
+        try {
+            const rooms = await load()
+            if (roomChangesDuringLoad !== changes) return
+            if (!changes.size) return ui.setAllRooms(rooms)
+            // A storage snapshot can finish after a room update or a read event has reached the UI.
+            const byId = new Map(rooms.map((room) => [room.roomId, room]))
+            for (const [roomId, change] of changes) {
+                const room = byId.get(roomId)
+                if ('roomId' in change) byId.set(roomId, change)
+                else if (room) byId.set(roomId, { ...room, ...change })
+            }
+            ui.setAllRooms([...byId.values()].sort((a, b) => b.utime - a.utime))
+        } finally {
+            if (roomChangesDuringLoad === changes) roomChangesDuringLoad = undefined
+        }
+    },
+    getUnreadRooms(): Room[] {
+        const cfg = getConfig()
+        const mode = getEffectiveNotificationMode(cfg.notificationMode, supportsNotifyMode)
+        return [...unreadRooms.values()].filter((room) =>
+            shouldIncludeUnreadRoom(room, {
+                mode,
+                globalPriority: cfg.priority,
+                countAtAll: !cfg.disableAtAll,
+                includeAtInPriority: false,
+            }),
+        )
+    },
+    updateNotificationMode(mode: NotificationMode) {
+        sendToMainWindow('updateNotificationMode', mode)
+        sendToSettingsWindow('updateNotificationMode', mode)
+    },
+    updateNotificationCapabilities(caps: { supportsNotifyMode: boolean; supportsNotificationSync: boolean }) {
+        supportsNotifyMode = caps.supportsNotifyMode
+        const effectiveMode = getEffectiveNotificationMode(getConfig().notificationMode, caps.supportsNotifyMode)
+        const payload = { ...caps, effectiveMode }
+        sendToMainWindow('updateNotificationCapabilities', payload)
+        sendToSettingsWindow('updateNotificationCapabilities', payload)
     },
     setAllChatGroups(chatGroups: ChatGroup[]) {
         sendToMainWindow('setAllChatGroups', chatGroups)
@@ -214,8 +296,15 @@ export default {
     setHideChatImageByDefault(enabled: boolean) {
         sendToMainWindow('setHideChatImageByDefault', enabled)
     },
+    setUseChatImageThumbnail(enabled: boolean) {
+        for (const win of BrowserWindow.getAllWindows()) {
+            sendToWindow(win, 'setUseChatImageThumbnail', enabled)
+        }
+    },
     setHideChatVideoByDefault(enabled: boolean) {
-        sendToMainWindow('setHideChatVideoByDefault', enabled)
+        for (const win of BrowserWindow.getAllWindows()) {
+            sendToWindow(win, 'setHideChatVideoByDefault', enabled)
+        }
     },
     setDisableChatGroupsSeeting(a: boolean) {
         sendToMainWindow('setDisableChatGroupsSeeting', a)
@@ -257,3 +346,5 @@ export default {
         sendToMainWindow('gotoMessage', { roomId, messageId })
     },
 }
+
+export default ui

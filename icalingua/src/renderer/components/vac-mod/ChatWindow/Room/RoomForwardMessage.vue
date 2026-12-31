@@ -1,6 +1,6 @@
 <template>
     <transition name="vac-slide-up">
-        <div v-if="showForwardPanel" class="vac-forward-container">
+        <div v-if="showForwardPanel" v-glass-lens="16" class="vac-forward-container" role="group" aria-label="多选消息">
             <div class="vac-forward-box">
                 <el-button
                     v-if="!standalone"
@@ -24,8 +24,15 @@
                     type="primary"
                     @click="recallMsgs"
                     :disabled="msgsToForward.length === 0"
-                    icon="el-icon-delete"
+                    icon="el-icon-refresh-left"
                     >批量撤回</el-button
+                >
+                <el-button
+                    type="danger"
+                    @click="removeMsgs"
+                    :disabled="msgsToForward.length === 0"
+                    icon="el-icon-delete"
+                    >批量删除</el-button
                 >
                 <el-button
                     type="primary"
@@ -44,13 +51,15 @@
             </div>
 
             <div class="vac-icon-forward">
-                <div class="vac-svg-button" @click="stopForward(false)">
+                <button type="button" class="vac-svg-button" aria-label="退出多选" @click="stopForward(false)">
                     <slot name="forward-close-icon">
                         <svg-icon name="close-outline" />
                     </slot>
-                </div>
+                </button>
             </div>
-            <div class="vac-selected-counter" v-if="showForwardPanel">已选 {{ msgsToForward.length }} 条消息</div>
+            <div class="vac-selected-counter" role="status" aria-live="polite">
+                已选 {{ msgsToForward.length }} 条消息
+            </div>
         </div>
     </transition>
 </template>
@@ -89,6 +98,12 @@ export default {
                 )
             })
             this.stopForward(false)
+        },
+        removeMsgs() {
+            const ids = this.msgsToForward.map((msg) => msg._id).filter((id) => id !== undefined && id !== null)
+            if (ids.length) {
+                this.$emit('request-remove-messages', ids)
+            }
         },
         async downloadImages() {
             const msgsToForward = this.msgsToForward.slice()
@@ -145,7 +160,7 @@ export default {
     .vac-forward-box {
         width: 100%;
         overflow: hidden;
-        background: var(--chat-footer-bg-color-forward);
+        background: var(--chat-footer-bg-color-forward, transparent);
         border-radius: 4px;
         padding: 8px 10px;
         display: flex;
@@ -166,7 +181,7 @@ export default {
     }
 
     .vac-forward-username {
-        color: var(--chat-message-color-forward-username);
+        color: var(--chat-message-color-forward-username, inherit);
         font-size: 12px;
         line-height: 15px;
         margin-bottom: 2px;
@@ -174,12 +189,18 @@ export default {
 
     .vac-forward-content {
         font-size: 12px;
-        color: var(--chat-message-color-forward-content);
+        color: var(--chat-message-color-forward-content, inherit);
         white-space: pre-line;
     }
 
     .vac-icon-forward {
         margin-left: 10px;
+
+        button {
+            background: transparent;
+            border: 0;
+            padding: 0;
+        }
 
         svg {
             height: 20px;

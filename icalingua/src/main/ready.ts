@@ -5,6 +5,7 @@ import { createBot, logOut } from './ipc/botAndStorage'
 import { getConfig } from './utils/configManager'
 import { startNoctaliaServer, stopNoctaliaServer } from './utils/noctaliaServer'
 import repl from 'repl'
+import { registerWallpaper } from './ipc/wallpaper'
 
 require('./utils/configManager')
 require('./ipc/system')
@@ -12,6 +13,7 @@ require('./ipc/botAndStorage')
 require('./ipc/openImage')
 app.setAppUserModelId('Icalingua++')
 startNoctaliaServer()
+registerWallpaper()
 protocol.registerBufferProtocol('jsbridge', () => {})
 if (process.env.NODE_ENV === 'development') {
     // 所有应用窗口共用默认会话，扩展只需在启动时加载一次。

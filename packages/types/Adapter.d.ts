@@ -1,15 +1,19 @@
+import type { StickerSearchPage } from './StickerSearch'
+import type { FlashTransferRequest, FlashTransferResponse } from './FlashTransfer'
 import SendMessageParams from './SendMessageParams'
 import LoginForm from './LoginForm'
-import Message from './Message'
-import { FakeMessage, FileElem, FriendInfo, GroupInfo, MemberInfo } from 'oicq-icalingua-plus-plus'
-import Room from './Room'
+import Message, { MessageReactionRequest } from './Message'
+import { FakeMessage, FileElem, FriendInfo, GroupInfo, MemberInfo, UserProfile } from 'oicq-icalingua-plus-plus'
+import Room, { RoomNotifyMode } from './Room'
 import IgnoreChatInfo from './IgnoreChatInfo'
 import SearchableGroup from './SearchableGroup'
 import RoamingStamp from './RoamingStamp'
 import SearchableFriend from './SearchableFriend'
 import ChatGroup from './ChatGroup'
 import SpecialFeature from './SpecialFeature'
-import MessagePageOptions from './MessagePage'
+import MessagePageOptions, { MessagePagination, MessageSearchPagination } from './MessagePage'
+import { FavoriteRequest, FavoriteResponse } from './Favorites'
+import { SelfProfileActionResult, SelfProfileResponse } from './SelfProfile'
 
 type CookiesDomain =
     | 'tenpay.com'
@@ -27,6 +31,7 @@ type CookiesDomain =
     | 'qun.qq.com'
     | 'ti.qq.com'
 
+/** New or changed methods are required; unsupported operations must explicitly report that they are unavailable. */
 export default interface Adapter {
     getMsgNewURL(id: string): Promise<string>
 
@@ -66,23 +71,32 @@ export default interface Adapter {
 
     fetchMessages(roomId: number, options: MessagePageOptions): Promise<Message[]>
 
-    fetchImageMessages(roomId: number, offset: number, endTime?: number): Promise<Message[]>
+    fetchImageMessages(roomId: number, pagination: MessagePagination, endTime?: number): Promise<Message[]>
 
     fetchMessagesAround(roomId: number, messageId: string, before: number, after: number): Promise<Message[]>
 
     resolveUnreadTargetMessageId(roomId: number, unreadCount: number): Promise<string | null>
 
-    fetchMessagesBySender(roomId: number, senderId: number, offset: number): Promise<Message[]>
+    fetchMessagesBySender(
+        roomId: number,
+        senderId: number,
+        pagination: MessagePagination,
+        snapshotTime?: number,
+    ): Promise<Message[]>
 
     /** Use roomId 0 to search all conversations. Pass senderId to restrict results to one sender. */
     searchMessages(
         roomId: number,
         keyword: string,
-        offset: number,
+        pagination: MessageSearchPagination,
         senderId?: number,
         startTime?: number,
         endTime?: number,
     ): Promise<Message[]>
+
+    canMigrateLegacyAtMessages(): boolean
+
+    migrateLegacyAtMessages(): Promise<void>
 
     sliderLogin(ticket: string): void
 
@@ -93,6 +107,13 @@ export default interface Adapter {
     updateChatGroup(name: string, chatGroup: ChatGroup): any
 
     updateMessage(roomId: number, messageId: string, message: object): any
+
+    canSearchEmoticons(): boolean
+
+    searchEmoticons(keyword: string, cursor: string): Promise<StickerSearchPage>
+
+    canSetMessageReaction(): boolean
+    setMessageReaction(request: MessageReactionRequest): Promise<void>
 
     sendGroupPoke(gin: number, uin: number): any
 
@@ -136,6 +157,16 @@ export default interface Adapter {
 
     setRoomPriority(roomId: number, priority: 1 | 2 | 3 | 4 | 5): any
 
+    setRoomNotifyMode(roomId: number, notifyMode: RoomNotifyMode): any
+
+    syncNotificationSettings(): Promise<{ ok: boolean; syncedGroups: number; error?: string }>
+
+    supportsNotificationSync?: boolean
+
+    canUseNotifyMode(): boolean
+
+    canSyncNotificationSettings(): boolean
+
     setRoomAutoDownload(roomId: number, autoDownload: boolean): any
 
     setRoomAutoDownloadPath(roomId: number, downloadPath: string): any
@@ -149,6 +180,11 @@ export default interface Adapter {
     removeChatGroup(name: string): any
 
     deleteMessage(roomId: number, messageId: string): any
+
+    removeMessages(
+        roomId: number,
+        messageIds: (string | number)[],
+    ): Promise<{ ok: boolean; removedIds?: string[]; error?: string }>
 
     hideMessage(roomId: number, messageId: string): any
 
@@ -176,13 +212,47 @@ export default interface Adapter {
 
     getSystemMsg(): any
 
-    handleRequest(type: 'friend' | 'group', flag: string, accept?: boolean): any
+    handleRequest(
+        type: 'friend' | 'group',
+        flag: string,
+        accept?: boolean,
+        cb?: (res: { ok: boolean; code?: number; error?: string }) => void,
+    ): any
 
-    setGroupKick(gin: number, uin: number): any
+    setGroupKick(gin: number, uin: number, rejectAddRequest?: boolean): any
 
-    setGroupLeave(gin: number): any
+    setGroupLeave(gin: number, isDismiss?: boolean): any
 
     setGroupBan(gin: number, uin: number, duration?: number): any
+
+    setGroupCard(gin: number, uin: number, card: string): Promise<{ ok: boolean; error?: string }>
+
+    setGroupAdmin(gin: number, uin: number, enable: boolean): Promise<{ ok: boolean; error?: string }>
+
+    setGroupSpecialTitle(
+        gin: number,
+        uin: number,
+        title: string,
+        duration?: number,
+    ): Promise<{ ok: boolean; error?: string }>
+
+    setGroupName(gin: number, name: string): Promise<{ ok: boolean; error?: string }>
+
+    setGroupEssence(
+        gin: number,
+        messageId: string,
+        isSet: boolean,
+        msgSeq?: number,
+        msgRandom?: number,
+    ): Promise<{ ok: boolean; error?: string }>
+
+    getGroupEssenceMessages(
+        gin: number,
+        pageIndex?: number,
+        pageSize?: number,
+    ): Promise<{ ok: boolean; messages?: any[]; isEnd?: boolean; error?: string }>
+
+    getGroupHonorInfo(gin: number, type?: string): Promise<{ ok: boolean; data?: any; error?: string }>
 
     setGroupAnonymousBan(gin: number, flag: string, duration?: number): any
 
@@ -194,6 +264,14 @@ export default interface Adapter {
 
     getDisabledFeatures(): Promise<SpecialFeature[]>
 
+    canUseFlashTransfer(): boolean
+    flashTransferRequest(
+        request: FlashTransferRequest,
+        progress?: (value: number) => void,
+    ): Promise<FlashTransferResponse>
+
+    favoritesRequest(request: FavoriteRequest): Promise<FavoriteResponse>
+
     getLoginDevices(): any
 
     deleteLoginDevice(flag: string): any
@@ -201,4 +279,27 @@ export default interface Adapter {
     getPrivateFileUrl(fileId: string): Promise<string>
 
     getNTPicURLbyFileid(fileId: string, appid: string): Promise<string>
+
+    getSelfProfile(): Promise<SelfProfileResponse>
+
+    getUserProfile(uin: number): Promise<UserProfile | null>
+
+    setSelfNickname(nickname: string): Promise<SelfProfileActionResult>
+
+    setSelfSignature(signature: string): Promise<SelfProfileActionResult>
+
+    setSelfAvatar(file: Buffer | string): Promise<SelfProfileActionResult>
+
+    canSyncStickers(): boolean
+
+    syncStickersNow(): Promise<{
+        ok: boolean
+        uploaded?: number
+        downloaded?: number
+        deletedLocal?: number
+        deletedRemote?: number
+        error?: string
+    }>
+
+    setBridgeStickerSyncEnabled(enabled: boolean): void
 }

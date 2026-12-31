@@ -61,6 +61,8 @@
                     @clear-last-unread-at="clearLastUnreadAt"
                     @fetch-messages-after="fetchMessageAfter"
                     @return-to-latest="returnToLatest"
+                    @open-group-member-panel="openGroupMemberPanel"
+                    @request-remove-messages="confirmRemoveMessages(roomId, $event)"
                 >
                     <template v-slot:menu-icon>
                         <i class="el-icon-more"></i>
@@ -88,6 +90,7 @@
                 <transition name="vac-stickers-panel-bottom">
                     <div
                         v-show="panel"
+                        v-glass-lens="22"
                         class="panel-bottom"
                         :style="{ height: stickerPanelHeight + 'px' }"
                         ref="stickerPanel"
@@ -115,6 +118,7 @@
                     <div
                         :style="{ minWidth: '300px', width: '320px', maxWidth: '500px' }"
                         v-show="panel"
+                        v-glass-lens="22"
                         class="panel-right"
                         ref="stickerPanel"
                     >
@@ -136,7 +140,17 @@
                 </transition>
             </template>
         </div>
+        <el-dialog title="群成员" :visible.sync="groupmemberShown" top="5vh" width="80%" class="dialog">
+            <TheGroupMemberPanel
+                @dblclick="openMemberChat"
+                :groupmemberShown="groupmemberShown"
+                :gin="groupmemberPanelGin"
+                v-if="groupmemberShown"
+            />
+        </el-dialog>
+        <StickerMoveDialog ref="stickerMoveDialog" />
         <el-dialog
+            custom-class="file-choice-dialog"
             :title="tempFileName"
             :visible.sync="chooseFileTypeShown"
             :close-on-click-modal="false"
@@ -153,10 +167,15 @@
 <script>
 import Room from '../components/vac-mod/ChatWindow/Room/Room.vue'
 import Stickers from '../components/Stickers.vue'
+import StickerMoveDialog from '../components/StickerMoveDialog.vue'
+import TheGroupMemberPanel from '../components/TheGroupMemberPanel.vue'
 import { ipcRenderer } from 'electron'
+import fs from 'fs'
+import path from 'path'
 import ipc from '../utils/ipc'
-import { processFiles } from '../utils/processFiles'
+import { buildChooseFileTypeTitle, buildSendMessagePayloads } from '../utils/processFiles'
 import { createRendererLifecycleScope } from '../utils/rendererLifecycleScope'
+import { messageIdsEquivalent } from '@icalingua/storage-providers/MessageId'
 import {
     compareMessageOrder,
     getMessageCursor,
@@ -167,12 +186,15 @@ import {
 import '../utils/themes'
 
 const NEARBY_MESSAGE_LOAD_LIMIT = 100
+const MAX_IN_PLACE_APPEND = 10_000
 
 export default {
     name: 'ChatWindowView',
     components: {
         Room,
         Stickers,
+        StickerMoveDialog,
+        TheGroupMemberPanel,
     },
     data() {
         return {
@@ -184,7 +206,9 @@ export default {
                 unreadCount: 0,
                 lastMessage: {},
             },
+            storePath: '',
             messages: [],
+            messageIndex: new Map(),
             deferredIncomingMessages: [],
             deferredIncomingIds: new Set(),
             messageLoadGeneration: 0,
@@ -216,6 +240,8 @@ export default {
             chooseFileTypeShown: false, // 选择文件类型对话框
             tempFile: null, // 临时文件
             tempFileName: '', // 临时文件名
+            groupmemberShown: false,
+            groupmemberPanelGin: 0,
         }
     },
     watch: {
@@ -268,6 +294,7 @@ export default {
         // 在首次 await 前注册，避免主进程的定位事件先于异步初始化到达。
         this.setupIpcListeners()
         this.dbUpgrade = await ipc.getDbUpgradeProgress()
+        this.storePath = await ipc.getStorePath()
 
         // 获取设置
         const settings = await ipc.getSettings()
@@ -365,6 +392,85 @@ export default {
             if (this.$refs.room?.scrollToMessage(atMessageId, false, true)) return
             await this.locateMessage(atMessageId)
         },
+        removeMessagesLocally(messageIds) {
+            const ids = Array.isArray(messageIds) ? messageIds : []
+            if (!ids.length) return
+            const matches = (msg) => msg && ids.some((id) => messageIdsEquivalent(msg._id, id))
+            const nextMessages = this.messages.filter((msg) => !matches(msg))
+            if (nextMessages.length !== this.messages.length) {
+                this.messages = nextMessages
+                const index = new Map()
+                for (let i = 0; i < nextMessages.length; i++) {
+                    const message = nextMessages[i]
+                    if (message && message._id !== undefined && message._id !== null) {
+                        index.set(messageIdKey(message._id), i)
+                    }
+                }
+                this.messageIndex = index
+            }
+            if (this.deferredIncomingMessages.length) {
+                this.deferredIncomingMessages = this.deferredIncomingMessages.filter((msg) => !matches(msg))
+                this.deferredIncomingIds = new Set(this.deferredIncomingMessages.map((msg) => messageIdKey(msg._id)))
+            }
+            if (this.$refs.room?.msgsToForward?.length) {
+                this.$refs.room.msgsToForward = this.$refs.room.msgsToForward.filter((msg) => !matches(msg))
+            }
+        },
+        async confirmRemoveMessages(roomId, messageIds) {
+            const ids = Array.from(
+                new Set((Array.isArray(messageIds) ? messageIds : []).filter((id) => id !== undefined && id !== null)),
+            )
+            if (!ids.length) return
+            const count = ids.length
+            const promptText =
+                count === 1
+                    ? '确定彻底删除这条消息吗？删除后将从本地和服务端记录中移除且无法恢复（不会撤回对方已收到的消息）。'
+                    : `确定彻底删除选中的 ${count} 条消息吗？删除后将从本地和服务端记录中移除且无法恢复（不会撤回对方已收到的消息）。`
+            try {
+                await this.$confirm(promptText, '删除消息', {
+                    confirmButtonText: '删除',
+                    confirmButtonClass: 'popup-danger',
+                    cancelButtonText: '取消',
+                    type: 'warning',
+                })
+            } catch {
+                return
+            }
+            const targetRoomId = roomId || this.roomId
+            const targetDomIds = this.messages
+                .filter((msg) => msg && ids.some((id) => messageIdsEquivalent(msg._id, id)))
+                .map((msg) => msg._id)
+            const commitLocal = () => {
+                this.removeMessagesLocally(ids)
+                if (this.$refs.room?.showForwardPanel) {
+                    this.$refs.room.closeForwardPanel()
+                }
+            }
+            if (targetRoomId === this.roomId && targetDomIds.length && this.$refs.room?.dissolveMessages) {
+                this.$refs.room.dissolveMessages(targetDomIds, commitLocal)
+            } else {
+                commitLocal()
+            }
+            const res = await ipc.removeMessages(targetRoomId, ids)
+            if (res && res.ok === false) {
+                this.$message.error(res.error || '删除消息失败')
+            }
+        },
+        openGroupMemberPanel() {
+            if (this.roomId < 0) {
+                this.groupmemberPanelGin = -this.roomId
+                this.groupmemberShown = true
+            }
+        },
+        async openMemberChat(id) {
+            if (!id) return
+            this.groupmemberShown = false
+            if (await ipc.isRoomInChatWindow(id)) {
+                ipc.focusChatWindow(id)
+            } else {
+                ipc.openRoomInNewWindow(id)
+            }
+        },
         async locateUnreadMessage(unreadCount, notFoundMessage = '找不到未读消息') {
             const count = Math.max(Number(unreadCount) || 0, 0)
             if (!count) return
@@ -403,13 +509,21 @@ export default {
                 if (generation === this.messageLoadGeneration) this.loading = false
             }
         },
+        rebuildMessageIndex(messages = this.messages) {
+            const index = new Map()
+            for (let i = 0; i < messages.length; i++) {
+                const key = messageIdKey(messages[i]._id)
+                if (!index.has(key)) index.set(key, i)
+            }
+            this.messageIndex = index
+        },
         getMessageIndex(messageId) {
-            const key = messageIdKey(messageId)
-            return this.messages.findIndex((message) => messageIdKey(message._id) === key)
+            return this.messageIndex.get(messageIdKey(messageId)) ?? -1
         },
         setMessageList(messages) {
             const normalized = normalizeMessageList(messages || [])
             for (const message of normalized) message.__v_skip = true
+            this.rebuildMessageIndex(normalized)
             this.messages = normalized
         },
         mergeMessages(messages) {
@@ -420,8 +534,15 @@ export default {
             if (!newMessages.length) return
             const lastMessage = this.messages[this.messages.length - 1]
             if (!lastMessage || compareMessageOrder(lastMessage, newMessages[0]) <= 0) {
-                for (const message of newMessages) message.__v_skip = true
-                this.messages = [...this.messages, ...newMessages]
+                const start = this.messages.length
+                for (let i = 0; i < newMessages.length; i++) {
+                    const message = newMessages[i]
+                    message.__v_skip = true
+                    this.messageIndex.set(messageIdKey(message._id), start + i)
+                }
+                // A long backlog of deferred messages can exceed the argument limit for push.
+                if (newMessages.length > MAX_IN_PLACE_APPEND) this.messages = this.messages.concat(newMessages)
+                else this.messages.push(...newMessages)
                 return
             }
             this.setMessageList(mergeMessageLists(this.messages, messages))
@@ -506,6 +627,22 @@ export default {
                     }))
             })
 
+            this.lifecycleScope.onIpc('removeMessages', (_, { roomId, messageIds }) => {
+                if (roomId && roomId !== this.roomId) return
+                const ids = Array.isArray(messageIds) ? messageIds : []
+                if (!ids.length) return
+                const visibleMatchedIds = this.messages
+                    .filter((msg) => msg && ids.some((id) => messageIdsEquivalent(msg._id, id)))
+                    .map((msg) => msg._id)
+                if (visibleMatchedIds.length && this.$refs.room?.dissolveMessages) {
+                    this.$refs.room.dissolveMessages(visibleMatchedIds, () => {
+                        this.removeMessagesLocally(ids)
+                    })
+                } else {
+                    this.removeMessagesLocally(ids)
+                }
+            })
+
             // 隐藏消息
             this.lifecycleScope.onIpc('hideMessage', (_, messageId) => {
                 const index = this.getMessageIndex(messageId)
@@ -545,7 +682,9 @@ export default {
                 if (roomId === this.roomId) {
                     const index = this.getMessageIndex(messageId)
                     if (index !== -1) {
-                        this.$set(this.messages, index, { ...this.messages[index], ...message })
+                        const updated = { ...this.messages[index], ...message }
+                        this.$set(this.messages, index, updated)
+                        if (messageIdKey(updated._id) !== messageIdKey(messageId)) this.rebuildMessageIndex()
                     } else if (message) {
                         this.updateDeferredIncomingMessage(messageId, (current) => ({ ...current, ...message }))
                     }
@@ -555,6 +694,73 @@ export default {
             // 禁言状态
             this.lifecycleScope.onIpc('setShutUp', (_, isShutUp) => {
                 this.isShutUp = isShutUp
+            })
+
+            this.lifecycleScope.onIpc('messageError', (_, message) => this.$message.error(message))
+            this.lifecycleScope.onIpc('messageSuccess', (_, message) => this.$message.success(message))
+
+            this.lifecycleScope.onIpc('confirmDeleteMessage', (_, { roomId, messageId }) => {
+                this.$confirm('确定撤回群成员消息?', '提示', {
+                    confirmButtonText: '确定',
+                    cancelButtonText: '取消',
+                    type: 'warning',
+                }).then(() => {
+                    ipc.deleteMessage(roomId, messageId)
+                })
+            })
+
+            this.lifecycleScope.onIpc('confirmRemoveMessages', (_, { roomId, messageIds }) => {
+                this.confirmRemoveMessages(roomId, messageIds)
+            })
+
+            this.lifecycleScope.onIpc('confirmDeleteSticker', (_, filename) => {
+                this.$confirm('确定删除本 Sticker?', '提示', {
+                    confirmButtonText: '确定',
+                    cancelButtonText: '取消',
+                    type: 'warning',
+                }).then(() => {
+                    fs.unlink(path.join(filename), () => this.$message('删除成功'))
+                })
+            })
+
+            this.lifecycleScope.onIpc('confirmDeleteStickerDir', (_, dirname) => {
+                this.$confirm('确定删除 Sticker 分类 ' + dirname + '?', '提示', {
+                    confirmButtonText: '确定',
+                    cancelButtonText: '取消',
+                    type: 'warning',
+                }).then(() => {
+                    fs.rmdir(path.join(this.storePath, 'stickers', dirname), { recursive: true }, () =>
+                        this.$message('删除成功'),
+                    )
+                })
+            })
+
+            this.lifecycleScope.onIpc('moveSticker', (_, filename) => {
+                this.$refs.stickerMoveDialog?.open(filename)
+            })
+
+            this.lifecycleScope.onIpc('openGroupMemberPanel', (_, panel) => {
+                if (panel?.shown) {
+                    if (this.roomId < 0) {
+                        this.groupmemberPanelGin = Number(panel.gin) || -this.roomId
+                        this.groupmemberShown = true
+                    }
+                } else {
+                    this.groupmemberShown = false
+                }
+            })
+            this.lifecycleScope.onIpc('confirmIgnoreChat', (_, data) => {
+                const message = [
+                    '屏蔽群聊将不再接受该群的消息。',
+                    '屏蔽个人将不再接受此人发送的私聊消息，且会自动隐藏其发送的群消息。',
+                ]
+                this.$confirm(message[data.id > 0 ? 1 : 0], `确定屏蔽 ${data.name}(${Math.abs(data.id)}) 的消息?`, {
+                    confirmButtonText: '确定',
+                    cancelButtonText: '取消',
+                    type: 'warning',
+                }).then(() => {
+                    ipc.ignoreChat(data)
+                })
             })
 
             // 窗口聚焦时清除未读
@@ -635,38 +841,46 @@ export default {
 
             if (this.isInMiddle) await this.returnToLatest()
 
-            const hasImages = (files || []).some((file) => file.type.includes('image'))
+            const hasImages = (files || []).some((file) => (file.type || '').includes('image'))
             const compressImages = hasImages ? (await ipc.getSettings()).compressImages : false
-            const processed = await processFiles(files || [], (msg) => this.$message.warning(msg), compressImages)
-            const media = [...(extraMedia || []), ...processed.media]
-
-            if (resend) ipc.deleteMessage(this.roomId, resend)
-            ipc.sendMessage({
+            const payloads = await buildSendMessagePayloads({
                 content,
                 roomId: this.roomId,
-                file: processed.file,
-                replyMessage,
                 room: this.room,
-                media,
+                files,
+                extraMedia,
+                replyMessage,
                 sticker,
                 messageType,
+                warnLargeFile: (msg) => this.$message.warning(msg),
+                compressImages,
             })
+
+            if (resend) ipc.deleteMessage(this.roomId, resend)
+            for (const payload of payloads) {
+                ipc.sendMessage(payload)
+            }
         },
 
         openImage: ipc.downloadFileByMessageData,
         downloadImage: ipc.downloadImage,
 
-        async openChooseFileType(file) {
-            if (!file) return
-            if ((await ipc.getSettings()).disableChooseFileType) return this.$refs.room.onFileChange(file)
+        async openChooseFileType(files) {
+            const list = Array.from(files || [])
+            if (!list.length) return
+            if ((await ipc.getSettings()).disableChooseFileType) return this.$refs.room.onFileChange(list)
+            this.tempFile = list
+            this.tempFileName = buildChooseFileTypeTitle(list)
             this.chooseFileTypeShown = true
-            this.tempFile = file
-            this.tempFileName = '选择文件 ' + file[0].name + ' 的发送方式'
         },
 
         chooseFileType(type) {
+            const files = this.tempFile
+            this.tempFile = null
             this.chooseFileTypeShown = false
-            this.$refs.room.onFileChange(this.tempFile, type === 'file')
+            if (files && files.length) {
+                this.$refs.room.onFileChange(files, type === 'file')
+            }
         },
 
         async sendDice(value) {

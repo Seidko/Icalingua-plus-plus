@@ -3,6 +3,9 @@ name: CI
 on:
   - workflow_dispatch
 
+env:
+  SIGNPATH_ENABLED: ${{ startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/develop' && vars.ENABLE_DEVELOP_SIGN == 'true') }}
+
 jobs:
   install:
     runs-on: ubuntu-24.04
@@ -42,7 +45,7 @@ jobs:
       - uses: actions/checkout@v3
 
       - name: upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pkgres
           path: pkgres/*
@@ -99,7 +102,7 @@ jobs:
         working-directory: icalingua
 
       - name: upload dist
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist
           path: icalingua/dist
@@ -118,7 +121,7 @@ jobs:
           node-version: "22"
 
       - name: get dist
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: dist
           path: icalingua/dist
@@ -149,21 +152,25 @@ jobs:
         run: pnpm build:electron --dir -c.extraMetadata.version=${{ needs.build-dist-bundle.outputs.version }}
         working-directory: icalingua
 
-      - uses: actions/upload-artifact@v4
+      - name: stage app.asar
+        # 直传模式下 artifact 名取文件名，先复制成带架构的名字，否则三个 job 会撞名
+        run: cp icalingua/build/linux-unpacked/resources/app.asar icalingua/build/app-x86_64.asar
+
+      - uses: actions/upload-artifact@v7
         name: upload app-x86_64.asar
         with:
-          name: app-x86_64.asar
-          path: icalingua/build/linux-unpacked/resources/app.asar
+          path: icalingua/build/app-x86_64.asar
+          archive: false
           if-no-files-found: error
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         name: upload app-x86_64.asar.unpacked
         with:
           name: app-x86_64.asar.unpacked
           path: icalingua/build/linux-unpacked/resources/app.asar.unpacked
           if-no-files-found: warn
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         name: upload x86_64
         with:
           name: x86_64-unpacked
@@ -200,7 +207,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: get dist
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: dist
           path: icalingua/dist
@@ -209,21 +216,24 @@ jobs:
         run: pnpm build:electron --arm64 --dir -c.extraMetadata.version=${{ needs.build-dist-bundle.outputs.version }}
         working-directory: icalingua
 
-      - uses: actions/upload-artifact@v4
+      - name: stage app.asar
+        run: cp icalingua/build/linux-arm64-unpacked/resources/app.asar icalingua/build/app-arm64.asar
+
+      - uses: actions/upload-artifact@v7
         name: upload app.asar
         with:
-          name: app-arm64.asar
-          path: icalingua/build/linux-arm64-unpacked/resources/app.asar
+          path: icalingua/build/app-arm64.asar
+          archive: false
           if-no-files-found: error
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         name: upload app-arm64.asar.unpacked
         with:
           name: app-arm64.asar.unpacked
           path: icalingua/build/linux-arm64-unpacked/resources/app.asar.unpacked
           if-no-files-found: warn
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         name: upload unpacked
         with:
           name: arm64-unpacked
@@ -270,7 +280,7 @@ jobs:
           key: ${{ runner.os }}-armv7l-native-better-sqlite3-13.0.3
 
       - name: get dist
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: dist
           path: icalingua/dist
@@ -311,21 +321,24 @@ jobs:
         run: pnpm build:electron --armv7l --dir -c.extraMetadata.version=${{ needs.build-dist-bundle.outputs.version }}
         working-directory: icalingua
 
-      - uses: actions/upload-artifact@v4
+      - name: stage app.asar
+        run: cp icalingua/build/linux-armv7l-unpacked/resources/app.asar icalingua/build/app-armv7l.asar
+
+      - uses: actions/upload-artifact@v7
         name: upload app.asar
         with:
-          name: app-armv7l.asar
-          path: icalingua/build/linux-armv7l-unpacked/resources/app.asar
+          path: icalingua/build/app-armv7l.asar
+          archive: false
           if-no-files-found: error
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         name: upload app-armv7l.asar.unpacked
         with:
           name: app-armv7l.asar.unpacked
           path: icalingua/build/linux-armv7l-unpacked/resources/app.asar.unpacked
           if-no-files-found: warn
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         name: upload unpacked
         with:
           name: armv7l-unpacked
@@ -340,7 +353,7 @@ jobs:
       - build-dist-bundle
     steps:
       - name: get the assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: pkgres
 
@@ -349,12 +362,16 @@ jobs:
         run: sed 's/VERSION/${{ needs.build-dist-bundle.outputs.arch-version }}/;s/ARCH/x86_64/' ${{ needs.build-dist-bundle.outputs.pkg-name }}.PKGBUILD.template > PKGBUILD
 
       - name: get binary for x86_64
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: app-x86_64.asar
 
+      # PKGBUILD 里写死的是 app.asar
+      - name: rename asar for makepkg
+        run: mv app-x86_64.asar app.asar
+
       - name: get unpacked native modules for x86_64
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: app-x86_64.asar.unpacked
           path: app.asar.unpacked
@@ -379,11 +396,11 @@ jobs:
       - id: pkgname
         run: echo "pkgname=$(ls *-x86_64.pkg.*)" >> $GITHUB_OUTPUT
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         name: upload x86_64
         with:
-          name: x86_64.pkg.tar.zst
           path: ${{ steps.pkgname.outputs.pkgname }}
+          archive: false
           if-no-files-found: error
 
       - name: 同步 docker 内外目录
@@ -400,7 +417,7 @@ jobs:
       - build-arm64
     steps:
       - name: get the assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: pkgres
 
@@ -409,12 +426,15 @@ jobs:
         run: sed 's/VERSION/${{ needs.build-dist-bundle.outputs.arch-version }}/;s/ARCH/aarch64/' ${{ needs.build-dist-bundle.outputs.pkg-name }}.PKGBUILD.template > PKGBUILD
 
       - name: get binary for aarch64
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: app-arm64.asar
 
+      - name: rename asar for makepkg
+        run: mv app-arm64.asar app.asar
+
       - name: get unpacked native modules for aarch64
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: app-arm64.asar.unpacked
           path: app.asar.unpacked
@@ -440,11 +460,11 @@ jobs:
       - id: pkgname
         run: echo "pkgname=$(ls *-aarch64.pkg.*)" >> $GITHUB_OUTPUT
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         name: upload aarch64
         with:
-          name: aarch64.pkg.tar.zst
           path: ${{ steps.pkgname.outputs.pkgname }}
+          archive: false
           if-no-files-found: error
 
       - name: 同步 docker 内外目录
@@ -461,7 +481,7 @@ jobs:
       - build-armv7l
     steps:
       - name: get the assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: pkgres
 
@@ -470,13 +490,16 @@ jobs:
         run: sed 's/VERSION/${{ needs.build-dist-bundle.outputs.arch-version }}/;s/ARCH/armv7l/' ${{ needs.build-dist-bundle.outputs.pkg-name }}.PKGBUILD.template > PKGBUILD
 
       - name: get binary for armv7l
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: app-armv7l.asar
 
+      - name: rename asar for makepkg
+        run: mv app-armv7l.asar app.asar
+
       - name: get unpacked native modules for armv7l
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: app-armv7l.asar.unpacked
           path: app.asar.unpacked
@@ -502,11 +525,11 @@ jobs:
       - id: pkgname
         run: echo "pkgname=$(ls *-armv7l.pkg.*)" >> $GITHUB_OUTPUT
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         name: upload armv7l
         with:
-          name: armv7l.pkg.tar.zst
           path: ${{ steps.pkgname.outputs.pkgname }}
+          archive: false
           if-no-files-found: error
 
       - name: 同步 docker 内外目录
@@ -557,7 +580,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: get built files
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: x86_64-unpacked
           path: icalingua/unpacked
@@ -568,11 +591,11 @@ jobs:
       - name: pack
         run: pnpm build:electron --pd unpacked -l ${{ matrix.package }} -c.extraMetadata.version=${{ needs.build-dist-bundle.outputs.version }}
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         name: upload ${{ matrix.package }}
         with:
-          name: x86_64.${{ matrix.package }}
           path: icalingua/build/*.${{ matrix.package }}
+          archive: false
           if-no-files-found: error
 
   pack-otherpkg-arm64:
@@ -617,7 +640,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: get built files
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: arm64-unpacked
           path: icalingua/unpacked
@@ -628,11 +651,11 @@ jobs:
       - name: pack
         run: pnpm build:electron --pd unpacked --arm64 -l ${{ matrix.package }} -c.extraMetadata.version=${{ needs.build-dist-bundle.outputs.version }}
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         name: upload ${{ matrix.package }}
         with:
-          name: arm64.${{ matrix.package }}
           path: icalingua/build/*.${{ matrix.package }}
+          archive: false
           if-no-files-found: error
 
   pack-otherpkg-armv7l:
@@ -677,7 +700,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: get built files
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: armv7l-unpacked
           path: icalingua/unpacked
@@ -688,11 +711,11 @@ jobs:
       - name: pack
         run: pnpm build:electron --pd unpacked --armv7l -l ${{ matrix.package }} -c.extraMetadata.version=${{ needs.build-dist-bundle.outputs.version }}
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         name: upload ${{ matrix.package }}
         with:
-          name: armv7l.${{ matrix.package }}
           path: icalingua/build/*.${{ matrix.package }}
+          archive: false
           if-no-files-found: error
 
   cleanup:
@@ -760,66 +783,28 @@ jobs:
         run: pnpm build
 
       - name: upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: bridge-oicq
           path: icalingua-bridge-oicq/build/
           if-no-files-found: error
 
-  build-windows64:
+  build-windows:
+    name: Build Windows (${{ matrix.arch }})
     runs-on: windows-2025
-    outputs:
-      version: ${{ steps.git-ver.outputs.version }}
-      arch-version: ${{ steps.version.outputs.arch-version }}
-      pkg-name: ${{ steps.version.outputs.pkg-name }}
-    steps:
-      - uses: actions/checkout@v3
-        with:
-          fetch-depth: 0
-
-      - name: Setup Node.js environment
-        uses: actions/setup-node@v3
-        with:
-          node-version: "22"
-
-      - name: Install pnpm
-        run: corepack enable
-
-      - name: pnpm install
-        run: pnpm install --frozen-lockfile
-
-      - id: git-ver
-        run: echo "version=$(git describe --tags | sed 's/v//')" >> $env:GITHUB_OUTPUT
-
-      - name: check version and write version info
-        run: node .github/check-version.js
-        id: version
-        env:
-          SHA: ${{ github.sha }}
-          REF: ${{ github.REF }}
-          GIT_VER: ${{ steps.git-ver.outputs.version }}
-
-      - name: build
-        run: pnpm build
-        working-directory: icalingua
-
-      - name: rename
-        run: ../../.github/winrename.bat x64
-        working-directory: icalingua/build
-
-      - uses: actions/upload-artifact@v4
-        name: Upload Icalingua_Windows64.exe
-        with:
-          name: Icalingua_Windows64.exe
-          path: icalingua/build/Icalingua++*.exe
-          if-no-files-found: error
-
-  build-windows32:
-    runs-on: windows-2025
-    outputs:
-      version: ${{ steps.git-ver.outputs.version }}
-      arch-version: ${{ steps.version.outputs.arch-version }}
-      pkg-name: ${{ steps.version.outputs.pkg-name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            directory: win-unpacked
+            command: pnpm build:electron --win --x64 --dir --publish never
+          - arch: ia32
+            directory: win-ia32-unpacked
+            command: pnpm build:win32 --dir --publish never
+          - arch: arm64
+            directory: win-arm64-unpacked
+            command: pnpm build:woa --dir --publish never
     steps:
       - uses: actions/checkout@v3
         with:
@@ -837,6 +822,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Cache ia32 native module
+        if: matrix.arch == 'ia32'
         id: cache-ia32-native
         uses: actions/cache@v4
         with:
@@ -844,7 +830,7 @@ jobs:
           key: ${{ runner.os }}-ia32-native-better-sqlite3-13.0.3
 
       - name: Build ia32 native module
-        if: steps.cache-ia32-native.outputs.cache-hit != 'true'
+        if: matrix.arch == 'ia32' && steps.cache-ia32-native.outputs.cache-hit != 'true'
         run: pnpm deps:win32
         working-directory: icalingua
 
@@ -853,35 +839,37 @@ jobs:
 
       - name: check version and write version info
         run: node .github/check-version.js
-        id: version
         env:
           SHA: ${{ github.sha }}
-          REF: ${{ github.REF }}
+          REF: ${{ github.ref }}
           GIT_VER: ${{ steps.git-ver.outputs.version }}
 
-      - name: build
+      - name: Build unpacked application
         run: |
           pnpm build:ci
-          pnpm build:win32
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ${{ matrix.command }}
         working-directory: icalingua
 
-      - name: rename
-        run: ../../.github/winrename.bat x86
-        working-directory: icalingua/build
+      - name: Check SQLite native architecture
+        run: node .github/check-windows-sqlite.cjs ${{ matrix.arch }} icalingua/build/${{ matrix.directory }}
 
-      - uses: actions/upload-artifact@v4
-        name: Upload Icalingua_Windows32.exe
+      - name: Upload unpacked application
+        uses: actions/upload-artifact@v7
         with:
-          name: Icalingua_Windows32.exe
-          path: icalingua/build/Icalingua++*.exe
+          name: windows-unpacked-${{ matrix.arch }}
+          path: icalingua/build/${{ matrix.directory }}/
           if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 1
+          compression-level: 0
 
-  build-windows-arm64:
+  sign-and-pack-windows:
     runs-on: windows-2025
-    outputs:
-      version: ${{ steps.git-ver.outputs.version }}
-      arch-version: ${{ steps.version.outputs.arch-version }}
-      pkg-name: ${{ steps.version.outputs.pkg-name }}
+    needs: build-windows
+    permissions:
+      actions: read
+      contents: read
     steps:
       - uses: actions/checkout@v3
         with:
@@ -903,27 +891,104 @@ jobs:
 
       - name: check version and write version info
         run: node .github/check-version.js
-        id: version
         env:
           SHA: ${{ github.sha }}
-          REF: ${{ github.REF }}
+          REF: ${{ github.ref }}
           GIT_VER: ${{ steps.git-ver.outputs.version }}
 
-      - name: build
+      - name: Compute expected Windows version metadata
+        id: signing-version
+        shell: pwsh
         run: |
-          pnpm build:ci
-          pnpm build:woa
-        working-directory: icalingua
+          @'
+          const fs = require('node:fs')
+          const { AppInfo } = require('app-builder-lib/out/appInfo')
+          const pkg = require('./icalingua/package.json')
+          const info = new AppInfo({ metadata: pkg, config: pkg.build })
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, [
+            `file-version=${info.buildVersion}`,
+            `app-product-version=${info.getVersionInWeirdWindowsForm()}`,
+            `installer-product-version=${info.version}`,
+            '',
+          ].join('\n'))
+          '@ | node
 
-      - name: rename
-        run: ../../.github/winrename.bat arm64
-        working-directory: icalingua/build
-
-      - uses: actions/upload-artifact@v4
-        name: Upload Icalingua_Windows_arm64.exe
+      - name: Download all unpacked applications
+        uses: actions/download-artifact@v8
         with:
-          name: Icalingua_Windows_arm64.exe
+          pattern: windows-unpacked-*
+          path: icalingua/build
+          merge-multiple: false
+
+      - name: Check downloaded SQLite native architectures
+        run: |
+          foreach ($arch in @('x64', 'ia32', 'arm64')) {
+            node .github/check-windows-sqlite.cjs $arch "icalingua/build/windows-unpacked-$arch"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Sign all three applications
+        if: env.SIGNPATH_ENABLED == 'true'
+        uses: ./.github/signpath
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID || secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || secrets.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || secrets.SIGNPATH_SIGNING_POLICY_SLUG || (startsWith(github.ref, 'refs/tags/v') && 'release-signing' || 'test-signing') }}
+          path: icalingua/build/windows-unpacked-*/Icalingua++.exe
+          base-directory: icalingua/build
+          artifact-name: unsigned-windows-apps
+          artifact-configuration-slug: windows-app
+          version: ${{ steps.signing-version.outputs.file-version }}
+          product-version: ${{ steps.signing-version.outputs.app-product-version }}
+
+      - name: Build all three NSIS installers
+        working-directory: icalingua
+        run: |
+          # Resolve the name here: cross-env on Windows expands electron-builder macros as environment variables.
+          $installerVersion = (Get-Content -LiteralPath package.json -Raw | ConvertFrom-Json).version
+          pnpm build:electron --win nsis --x64 --prepackaged build/windows-unpacked-x64 --publish never "-c.artifactName=Icalingua++-${installerVersion}_x64.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm build:win32 --prepackaged build/windows-unpacked-ia32 --publish never "-c.artifactName=Icalingua++-${installerVersion}_x86.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm build:woa --prepackaged build/windows-unpacked-arm64 --publish never "-c.artifactName=Icalingua++-${installerVersion}_arm64.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Sign all three installers
+        if: env.SIGNPATH_ENABLED == 'true'
+        uses: ./.github/signpath
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID || secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || secrets.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || secrets.SIGNPATH_SIGNING_POLICY_SLUG || (startsWith(github.ref, 'refs/tags/v') && 'release-signing' || 'test-signing') }}
           path: icalingua/build/Icalingua++*.exe
+          base-directory: icalingua/build
+          artifact-name: unsigned-windows-installers
+          artifact-configuration-slug: windows-installer
+          version: ${{ steps.signing-version.outputs.file-version }}
+          product-version: ${{ steps.signing-version.outputs.installer-product-version }}
+
+      # archive:false accepts only one file per call; keep the existing release artifact names.
+      - name: Upload Icalingua_Windows64.exe
+        uses: actions/upload-artifact@v7
+        with:
+          path: icalingua/build/Icalingua++*_x64.exe
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload Icalingua_Windows32.exe
+        uses: actions/upload-artifact@v7
+        with:
+          path: icalingua/build/Icalingua++*_x86.exe
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload Icalingua_Windows_arm64.exe
+        uses: actions/upload-artifact@v7
+        with:
+          path: icalingua/build/Icalingua++*_arm64.exe
+          archive: false
           if-no-files-found: error
 
   build-macos:
@@ -978,11 +1043,11 @@ jobs:
         run: pnpm build --universal
         working-directory: icalingua
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         name: Upload Icalingua++.dmg
         with:
-          name: Icalingua++.dmg
           path: icalingua/build/Icalingua++*.dmg
+          archive: false
           if-no-files-found: error
 
   release:
@@ -996,145 +1061,68 @@ jobs:
       - pack-otherpkg-arm64
       - pack-otherpkg-armv7l
       - build-dist-bundle
-      - build-windows64
-      - build-windows32
+      - sign-and-pack-windows
       - build-macos
-      - build-windows-arm64
     steps:
       - name: Make dir
         run: mkdir release
 
-      - name: get app-x86_64.asar
-        uses: actions/download-artifact@v4
+      # 直传的 artifact 名字就是文件名，直接按扩展名批量拉取
+      - name: get asar
+        uses: actions/download-artifact@v8
         with:
-          name: app-x86_64.asar
-
-      - name: rename app-x86_64.asar
-        run: mv app.asar release/app-x86_64.asar
-
-      - name: get app-arm64.asar
-        uses: actions/download-artifact@v4
-        with:
-          name: app-arm64.asar
-
-      - name: rename app-arm64.asar
-        run: mv app.asar release/app-arm64.asar
-
-      - name: get app-armv7l.asar
-        uses: actions/download-artifact@v4
-        with:
-          name: app-armv7l.asar
-
-      - name: rename app-armv7l.asar
-        run: mv app.asar release/app-armv7l.asar
-
-      - name: get aarch64.pkg.tar.zst
-        uses: actions/download-artifact@v4
-        with:
-          name: aarch64.pkg.tar.zst
+          pattern: app-*.asar
           path: release
+          merge-multiple: true
 
-      - name: get arm64.AppImage
-        uses: actions/download-artifact@v4
+      - name: get archlinux packages
+        uses: actions/download-artifact@v8
         with:
-          name: arm64.AppImage
+          pattern: "*.pkg.tar.zst"
           path: release
+          merge-multiple: true
 
-      - name: get arm64.deb
-        uses: actions/download-artifact@v4
+      - name: get AppImage
+        uses: actions/download-artifact@v8
         with:
-          name: arm64.deb
+          pattern: "*.AppImage"
           path: release
+          merge-multiple: true
 
-      - name: get arm64.rpm
-        uses: actions/download-artifact@v4
+      - name: get deb
+        uses: actions/download-artifact@v8
         with:
-          name: arm64.rpm
+          pattern: "*.deb"
           path: release
+          merge-multiple: true
 
-      - name: get arm64.tar.xz
-        uses: actions/download-artifact@v4
+      - name: get rpm
+        uses: actions/download-artifact@v8
         with:
-          name: arm64.tar.xz
+          pattern: "*.rpm"
           path: release
+          merge-multiple: true
 
-      - name: get armv7l.AppImage
-        uses: actions/download-artifact@v4
+      - name: get tar.xz
+        uses: actions/download-artifact@v8
         with:
-          name: armv7l.AppImage
+          pattern: "*.tar.xz"
           path: release
+          merge-multiple: true
 
-      - name: get armv7l.deb
-        uses: actions/download-artifact@v4
+      - name: get windows installers
+        uses: actions/download-artifact@v8
         with:
-          name: armv7l.deb
+          pattern: "*.exe"
           path: release
+          merge-multiple: true
 
-      - name: get armv7l.rpm
-        uses: actions/download-artifact@v4
+      - name: get dmg
+        uses: actions/download-artifact@v8
         with:
-          name: armv7l.rpm
+          pattern: "*.dmg"
           path: release
-
-      - name: get armv7l.tar.xz
-        uses: actions/download-artifact@v4
-        with:
-          name: armv7l.tar.xz
-          path: release
-
-      - name: get x86_64.AppImage
-        uses: actions/download-artifact@v4
-        with:
-          name: x86_64.AppImage
-          path: release
-
-      - name: get x86_64.tar.xz
-        uses: actions/download-artifact@v4
-        with:
-          name: x86_64.tar.xz
-          path: release
-
-      - name: get x86_64.deb
-        uses: actions/download-artifact@v4
-        with:
-          name: x86_64.deb
-          path: release
-
-      - name: get x86_64.pkg.tar.zst
-        uses: actions/download-artifact@v4
-        with:
-          name: x86_64.pkg.tar.zst
-          path: release
-
-      - name: get x86_64.rpm
-        uses: actions/download-artifact@v4
-        with:
-          name: x86_64.rpm
-          path: release
-
-      - name: get Icalingua_Windows64.exe
-        uses: actions/download-artifact@v4
-        with:
-          name: Icalingua_Windows64.exe
-          path: release
-
-      - name: get Icalingua_Windows32.exe
-        uses: actions/download-artifact@v4
-        with:
-          name: Icalingua_Windows32.exe
-          path: release
-
-      - name: get Icalingua_Windows_arm64.exe
-        uses: actions/download-artifact@v4
-        with:
-          name: Icalingua_Windows_arm64.exe
-          path: release
-
-      - name: get Icalingua++.dmg
-        uses: actions/download-artifact@v4
-        with:
-          name: Icalingua++.dmg
-          path: release
+          merge-multiple: true
 
       - name: Release
         uses: fnkr/github-action-ghr@ghr-options
@@ -1144,3 +1132,30 @@ jobs:
           GHR_REPLACE: true
           GHR_TITLE: ${{ needs.build-dist-bundle.outputs.version }}
           GHR_DRAFT: true
+
+  publish-repo:
+    # 通过 GitHub Actions OIDC 通知 pacman.ltd 网关主动拉取本次构建的 x86_64/aarch64 artifact 入库（零 Secret）
+    if: >-
+      github.repository == 'Icalingua-plus-plus/Icalingua-plus-plus' &&
+      (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
+    needs:
+      - pack-archpkg-x86_64
+      - pack-archpkg-aarch64
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    steps:
+      - name: 通过 OIDC 触发 pacman.ltd 拉取并发布 Arch 软件包
+        run: |
+          set -euo pipefail
+          OIDC_TOKEN=$(curl -fsSL \
+            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https://ingest.pacman.ltd" \
+            | jq -er '.value')
+
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer $OIDC_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d '{"issuer":"icalingua-plus-plus"}' \
+            https://ingest.pacman.ltd/ingest/github
+          echo ""

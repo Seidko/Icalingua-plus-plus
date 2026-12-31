@@ -16,11 +16,11 @@
         >
             <img :src="lightning" v-if="flash" class="vac-image-lightning" />
             <el-image
-                :src="file.url"
+                :src="displayUrl"
                 :class="{ 'vac-image-flash': flash }"
                 fit="cover"
                 referrer-policy="no-referrer"
-                @load="imageLoading = false"
+                @load="onImageLoad"
                 @error="onImageError"
             >
                 <div slot="error" class="image-slot">
@@ -29,10 +29,15 @@
             </el-image>
         </div>
 
-        <details v-if="isHidden">
+        <details v-if="isHidden" @toggle="onHiddenImageToggle">
             <summary style="cursor: pointer">Hidden image</summary>
-            <loader :style="{ top: `${imageResponsive.loaderTop}px` }" :show="isImageLoading" />
+            <loader
+                v-if="hiddenImageRevealed"
+                :style="{ top: `${imageResponsive.loaderTop}px` }"
+                :show="isImageLoading"
+            />
             <div
+                v-if="hiddenImageRevealed"
                 class="vac-message-image-mod"
                 :class="{
                     'vac-image-loading': isImageLoading,
@@ -45,10 +50,10 @@
                 @click="openImage"
             >
                 <el-image
-                    :src="file.url"
+                    :src="displayUrl"
                     fit="cover"
                     referrer-policy="no-referrer"
-                    @load="imageLoading = false"
+                    @load="onImageLoad"
                     @error="onImageError"
                 >
                     <div slot="error" class="image-slot">
@@ -65,6 +70,8 @@ import Loader from '../../components/Loader'
 import SvgIcon from '../../components/SvgIcon'
 import FormatMessage from '../../components/FormatMessage'
 import { ipcRenderer } from 'electron'
+import { shouldUseMessageImageThumbnail } from '../../../../utils/imageVisualKind'
+import { extractNtPicParams, toQqImageOriginalUrl, toQqImageThumbnailUrl } from '../../../../utils/qqImageUrl'
 
 export default {
     name: 'MessageImage',
@@ -79,6 +86,7 @@ export default {
         content: { type: String, default: '' },
         showForwardPanel: { type: Boolean, required: true },
         hideChatImageByDefault: { type: Boolean, required: false, default: false },
+        useChatImageThumbnail: { type: Boolean, required: false, default: true },
         localImageViewerByDefault: { type: Boolean, required: false, default: false },
         messageId: { type: [String, Number], required: true },
         imageIndex: { type: Number, default: 0 },
@@ -87,9 +95,11 @@ export default {
     data() {
         return {
             imageLoading: true,
+            hiddenImageRevealed: false,
             imageResponsive: '',
             err: false,
             retried: false,
+            fallbackOriginalForUrl: '',
             lightning: `file://${__static}/lightning.svg`,
         }
     },
@@ -101,6 +111,27 @@ export default {
         isHidden() {
             return this.hideChatImageByDefault || /[!！] *[Hh] *[Ii] *[Dd] *[Ee]/.test(this.content)
         },
+        useThumbnail() {
+            return (
+                this.useChatImageThumbnail &&
+                this.fallbackOriginalForUrl !== this.file?.url &&
+                shouldUseMessageImageThumbnail(this.file, true)
+            )
+        },
+        displayUrl() {
+            const url = this.file?.url
+            if (!url) return ''
+            return this.useThumbnail ? toQqImageThumbnailUrl(url) : toQqImageOriginalUrl(url)
+        },
+    },
+
+    watch: {
+        displayUrl(next, prev) {
+            if (next && next !== prev) {
+                this.imageLoading = true
+                this.err = false
+            }
+        },
     },
 
     mounted() {
@@ -111,40 +142,44 @@ export default {
     },
 
     methods: {
+        onHiddenImageToggle(event) {
+            // Keep the image mounted after its first reveal to avoid reloading on every toggle.
+            if (event.target.open) this.hiddenImageRevealed = true
+        },
+        onImageLoad() {
+            this.imageLoading = false
+            this.err = false
+        },
         async onImageError() {
             this.imageLoading = false
             this.err = true
-            if (
-                !this.retried &&
-                this.file &&
-                this.file.url &&
-                this.file.url.includes('&fileid=') &&
-                (this.file.url.startsWith('https://multimedia.nt.qq.com.cn/download') ||
-                    this.file.url.startsWith('https://gchat.qpic.cn/download'))
-            ) {
+            const currentUrl = this.file?.url
+            const ntParams = extractNtPicParams(currentUrl)
+            if (!this.retried && ntParams) {
                 this.retried = true
                 try {
-                    const u = new URL(this.file.url)
-                    const fileid = u.searchParams.get('fileid')
-                    const appid = u.searchParams.get('appid') || '1407'
-                    if (fileid) {
-                        const newUrl = await ipcRenderer.invoke('getNTPicURLbyFileid', fileid, appid)
-                        if (newUrl && newUrl !== this.file.url) {
-                            this.file.url = newUrl
-                            this.imageLoading = true
-                            this.err = false
-                            return
-                        }
+                    const newUrl = await ipcRenderer.invoke('getNTPicURLbyFileid', ntParams.fileId, ntParams.appid)
+                    if (newUrl && newUrl !== currentUrl) {
+                        this.file.url = newUrl
+                        this.fallbackOriginalForUrl = ''
+                        this.imageLoading = true
+                        this.err = false
+                        return
                     }
                 } catch (e) {
                     console.error('刷新图片链接失败:', e)
                 }
             }
+            if (currentUrl && this.useThumbnail && toQqImageOriginalUrl(currentUrl) !== this.displayUrl) {
+                this.fallbackOriginalForUrl = currentUrl
+                this.imageLoading = true
+                this.err = false
+            }
         },
         openImage() {
             if (this.showForwardPanel) return
             this.$emit('open-image', {
-                url: this.file.url,
+                url: toQqImageOriginalUrl(this.file.url),
                 messageId: this.messageId,
                 imageIndex: this.imageIndex,
             })

@@ -8,7 +8,17 @@
             {{ textMessages.NEW_MESSAGES }}
         </div>
 
-        <div v-if="message.system" class="vac-card-info vac-card-system">
+        <div
+            v-if="message.system"
+            :id="message._id"
+            class="vac-card-info vac-card-system"
+            :class="{
+                'vac-message-clickable': showForwardPanel,
+                'vac-message-selected': selected,
+            }"
+            @click="selectMessage"
+            @click.right.prevent="$emit('ctx', $event)"
+        >
             <template v-for="(part, index) in msgSystemParts">
                 <span v-if="part.type === 'text'" :key="index">{{
                     usePanguJs ? panguSpacing(part.content) : part.content
@@ -90,6 +100,7 @@
                                     message.role !== 'member' &&
                                     !(message.mirai && message.mirai.eqq.type === 'tg')
                                 "
+                                class="glass-role"
                                 style="margin-left: 10px"
                             >
                                 {{ message.role }}
@@ -109,6 +120,7 @@
                             :showForwardPanel="showForwardPanel"
                             :forward-res-id="forwardResId"
                             :hide-chat-image-by-default="hideChatImageByDefault"
+                            :use-chat-image-thumbnail="useChatImageThumbnail"
                             :local-image-viewer-by-default="localImageViewerByDefault"
                             :usePanguJs="usePanguJs"
                             @open-forward="$emit('open-forward', $event)"
@@ -150,6 +162,7 @@
                                     :image-hover="imageHover"
                                     :showForwardPanel="showForwardPanel"
                                     :hide-chat-image-by-default="hideChatImageByDefault"
+                                    :use-chat-image-thumbnail="useChatImageThumbnail"
                                     :local-image-viewer-by-default="localImageViewerByDefault"
                                     :message-id="message._id"
                                     :image-index="part.fileIndex"
@@ -166,6 +179,7 @@
                                     :code="message.code"
                                     :disableQLottie="disableQLottie"
                                     :usePanguJs="usePanguJs"
+                                    :legacy-at-compat="true"
                                     @open-forward="$emit('open-forward', $event)"
                                 >
                                     <template #deleted-icon="data">
@@ -187,6 +201,7 @@
                                 :image-hover="imageHover"
                                 :showForwardPanel="showForwardPanel"
                                 :hide-chat-image-by-default="hideChatImageByDefault"
+                                :use-chat-image-thumbnail="useChatImageThumbnail"
                                 :local-image-viewer-by-default="localImageViewerByDefault"
                                 :message-id="message._id"
                                 :image-index="i"
@@ -205,6 +220,7 @@
                             :image-hover="imageHover"
                             :showForwardPanel="showForwardPanel"
                             :hide-chat-image-by-default="hideChatImageByDefault"
+                            :use-chat-image-thumbnail="useChatImageThumbnail"
                             :local-image-viewer-by-default="localImageViewerByDefault"
                             :message-id="message._id"
                             :image-index="0"
@@ -212,11 +228,15 @@
                             @open-image="$emit('open-image', $event)"
                         />
 
-                        <message-video
-                            v-else-if="isVideo"
-                            :isHidden="hideChatVideoByDefault"
-                            :url="message.file.url"
-                        ></message-video>
+                        <template v-else-if="isVideo">
+                            <message-video
+                                v-if="playChatVideoInNewWindow !== null"
+                                :is-hidden="hideChatVideoByDefault"
+                                :play-in-new-window="playChatVideoInNewWindow"
+                                :message-id="$route.name === 'history-page' ? undefined : message._id"
+                                :url="message.file.url"
+                            />
+                        </template>
 
                         <div v-else-if="isAudio" class="vac-audio-message">
                             <div v-if="isAudioDecoding" class="vac-audio-decoding" title="语音解码中">
@@ -279,6 +299,7 @@
                             :code="message.code"
                             :disableQLottie="disableQLottie"
                             :usePanguJs="usePanguJs"
+                            :legacy-at-compat="true"
                             @open-forward="$emit('open-forward', $event)"
                         >
                             <template #deleted-icon="data">
@@ -298,9 +319,21 @@
                         />
 
                         <div class="vac-text-timestamp" :title="message.date + ' ' + message.timestamp">
-                            <span>{{ message.timestamp }}</span>
+                            <span>{{ formattedTimestamp }}</span>
                         </div>
                     </div>
+                    <MessageReactions
+                        v-if="
+                            !message.deleted &&
+                            !message.hide &&
+                            message.emoji_reactions &&
+                            message.emoji_reactions.length
+                        "
+                        :reactions="message.emoji_reactions"
+                        :align-end="message.senderId === currentUserId"
+                        :interactive="canReact"
+                        @toggle="$emit('toggle-reaction', $event)"
+                    />
                     <div :class="{ vrButtons: true, self: message.senderId === currentUserId }" v-if="isSteamVrRunning">
                         <div v-if="message.content" @click="copy">
                             <img
@@ -335,6 +368,7 @@ import SvgIcon from '../../components/SvgIcon'
 import FormatMessage from '../../components/FormatMessage'
 
 import MessageReply from './MessageReply'
+import MessageReactions from './MessageReactions'
 import MessageImage from './MessageImage'
 import MessageVideo from './MessageVideo'
 import MessageAudio from './MessageAudio'
@@ -360,6 +394,7 @@ export default {
         SvgIcon,
         FormatMessage,
         MessageReply,
+        MessageReactions,
         MessageImage,
         MessageAudio,
         MessageVideo,
@@ -372,6 +407,7 @@ export default {
         currentUserId: { type: [String, Number], required: true },
         textMessages: { type: Object, required: true },
         message: { type: Object, required: true },
+        canReact: { type: Boolean, default: false },
         showDate: { type: Boolean, default: false },
         messageOffset: { type: Boolean, default: false },
         audioSession: { type: Object, default: null },
@@ -384,12 +420,15 @@ export default {
         linkify: { type: Boolean, default: true },
         forwardResId: { type: String, required: false },
         hideChatImageByDefault: { type: Boolean, required: true },
+        useChatImageThumbnail: { type: Boolean, default: true },
         hideChatVideoByDefault: { type: Boolean, required: true },
+        playChatVideoInNewWindow: { type: Boolean, default: null },
         localImageViewerByDefault: { type: Boolean, required: true },
         disableQLottie: { type: Boolean, required: true },
         recordPath: { type: String, required: true },
         usePanguJs: { type: Boolean, required: false, default: false },
         isSteamVrRunning: { type: Boolean, required: false, default: false },
+        dateRefreshKey: { type: Number, default: 0 },
     },
 
     data() {
@@ -491,6 +530,25 @@ export default {
                 !this.message.flash &&
                 (!type || type.startsWith('image/') || type.startsWith('audio/'))
             )
+        },
+        formattedTimestamp() {
+            const date = this.message.date
+            if (!date) return this.message.timestamp
+
+            const fullTimestamp = `${date} ${this.message.timestamp}`
+            if (date.length !== 10 || date[4] !== '/' || date[7] !== '/') return fullTimestamp
+
+            const year = Number(date.slice(0, 4))
+            const month = Number(date.slice(5, 7))
+            const day = Number(date.slice(8, 10))
+            if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) {
+                return fullTimestamp
+            }
+
+            const now = this.dateRefreshKey ? new Date(this.dateRefreshKey) : new Date()
+            if (year !== now.getFullYear()) return fullTimestamp
+            if (month === now.getMonth() + 1 && day === now.getDate()) return this.message.timestamp
+            return `${month}/${day} ${this.message.timestamp}`
         },
     },
 
@@ -1009,7 +1067,7 @@ export default {
     }
 
     div {
-        background: rgba(255, 255, 255, 0.7);
+        background: color-mix(in srgb, var(--chat-message-bg-color) 70%, transparent);
         border-radius: 4px;
         width: 28px;
         height: 28px;

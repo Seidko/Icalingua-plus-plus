@@ -7,9 +7,14 @@ import RedisStorageProvider from '@icalingua/storage-providers/RedisStorageProvi
 import SQLStorageProvider from '@icalingua/storage-providers/SQLStorageProvider'
 import { broadcast, broadcastDatabaseUpgradeProgress } from '../providers/socketIoProvider'
 import OnebotClient, { GroupMessage } from '../clients/OnebotClient'
-import Room from '@icalingua/types/Room'
+import Room, { RoomNotifyMode } from '@icalingua/types/Room'
+import { inferNotifyMode, normalizeNotifyMode, notifyModeToPriority, priorityToNotifyMode } from '../utils/notifyMode'
+import { cleanProfileText } from '../utils/cleanProfileText'
 import ChatGroup from '@icalingua/types/ChatGroup'
+import { FavoriteRequest, FavoriteResponse } from '@icalingua/types/Favorites'
+import { SelfProfileActionResult, SelfProfileResponse } from '@icalingua/types/SelfProfile'
 import clients from '../utils/clients'
+import { removeMessagesFromStorage } from '../utils/removeMessagesHelper'
 import IgnoreChatInfo from '@icalingua/types/IgnoreChatInfo'
 import getSysInfo from '../utils/getSysInfo'
 import {
@@ -29,9 +34,9 @@ import {
     Ret,
 } from 'oicq-icalingua-plus-plus'
 import Message from '@icalingua/types/Message'
-import MessagePageOptions from '@icalingua/types/MessagePage'
+import MessagePageOptions, { MessagePagination, MessageSearchPagination } from '@icalingua/types/MessagePage'
 import createProcessMessage, { registerSilkDecodeCompleter } from '../utils/processMessage'
-import { decodeIcalinguaAtName, findIcalinguaAtMarkup } from '../utils/icalinguaAt'
+import { convertLegacyIcalinguaAt, decodeIcalinguaAtName, findIcalinguaAtMarkup } from '../utils/icalinguaAt'
 import {
     getMediaPartIndex,
     shiftMediaOrdersAfterTextReplacement,
@@ -55,6 +60,24 @@ let storage: StorageProvider
 let uin: number
 let bkn: number = 0
 let nickname: string
+let online = true
+let backendInfo = ''
+let loadingOnlineStatus = false
+let loadingBackendInfo = false
+
+const sendOnlineState = (target?: Socket) =>
+    clients.sendOnlineData(
+        {
+            online,
+            nick: nickname,
+            uin,
+            sysInfo: getSysInfo() + backendInfo,
+            bkn: 0,
+            canMigrateLegacyAtMessages: !!storage,
+            canUseFlashTransfer: false,
+        },
+        target,
+    )
 
 // 群成员信息缓存
 const MEMBER_CACHE_TTL = 5 * 60 * 1000 // 5分钟
@@ -131,6 +154,17 @@ const initStorage = async () => {
         process.exit(2)
     }
 }
+const reportLatestMessageRead = async (roomId: number, messages?: Message[]) => {
+    const list = messages ?? (await storage.fetchMessages(roomId, {}, 10)) ?? []
+    for (let i = list.length - 1; i >= 0; i--) {
+        const id = list[i]?._id
+        if (typeof id === 'string' && Number.isFinite(Number(id))) {
+            adapter.reportRead(id)
+            return
+        }
+    }
+}
+
 const attachEventHandler = () => {
     bot.on('message', async (data) => {
         if (data.time !== lastReceivedMessageInfo.timestamp) {
@@ -229,6 +263,7 @@ const attachEventHandler = () => {
         if (message.file && message.file.type.startsWith('image/')) image = message.file.url
         broadcast('notify', {
             priority: room.priority,
+            notifyMode: inferNotifyMode(room),
             roomId,
             at,
             isSelfMsg,
@@ -689,11 +724,11 @@ const replaceRkey = (url: string) => {
 }
 
 const adapter: typeof oicqAdapter = {
+    migrateLegacyAtMessages: () => storage.migrateLegacyAtMessages(),
     loggedIn: false,
     async createBot(form: LoginForm) {
         bot = new OnebotClient(config.onebot)
         await bot.connect()
-        adapter.loggedIn = true
         const loginInfo = await bot.getLoginInfo()
         uin = loginInfo.user_id
         nickname = loginInfo.nickname
@@ -701,30 +736,47 @@ const adapter: typeof oicqAdapter = {
         loginForm.username = loginInfo.user_id
         await initStorage()
         attachEventHandler()
-        setInterval(adapter.sendOnlineData, 1000 * 60)
+        adapter.loggedIn = true
+        setInterval(() => void adapter.sendOnlineData().catch(console.error), 1000 * 60)
         userConfig.account = loginForm
         saveUserConfig()
-        adapter.sendOnlineData()
+        await adapter.sendOnlineData()
         refreshRkey()
         setInterval(refreshRkey, 1000 * 60 * 10)
     },
-    async sendOnlineData() {
-        const versionInfo = await bot.getVersionInfo()
-        clients.sendOnlineData({
-            online: (await bot.getStatus()).online,
-            nick: nickname,
-            uin,
-            sysInfo:
-                getSysInfo() +
-                '\n\n' +
-                `OneBot Backend: ${versionInfo.app_name} ${versionInfo.app_version}` +
-                (versionInfo.runtime_os && versionInfo.runtime_version
-                    ? `\n${versionInfo.runtime_os} ${versionInfo.runtime_version}`
-                    : ''),
-            bkn: 0,
-        })
-        clients.setAllRooms(await storage.getAllRooms())
-        clients.setAllChatGroups(await storage.getAllChatGroups())
+    async sendOnlineData(target?: Socket) {
+        sendOnlineState(target)
+        if (!target && !loadingOnlineStatus) {
+            loadingOnlineStatus = true
+            void bot
+                .getStatus()
+                .then((status) => {
+                    if (online === status.online) return
+                    online = status.online
+                    sendOnlineState()
+                })
+                .catch(console.error)
+                .finally(() => {
+                    loadingOnlineStatus = false
+                })
+        }
+        if (!target && !backendInfo && !loadingBackendInfo) {
+            loadingBackendInfo = true
+            void bot
+                .getVersionInfo()
+                .then((info) => {
+                    backendInfo = `\n\nOneBot Backend: ${info.app_name} ${info.app_version}`
+                    if (info.runtime_os && info.runtime_version) {
+                        backendInfo += `\n${info.runtime_os} ${info.runtime_version}`
+                    }
+                    sendOnlineState()
+                })
+                .catch(console.error)
+                .finally(() => {
+                    loadingBackendInfo = false
+                })
+        }
+        await clients.sendRoomSnapshot(storage, target)
     },
     async getMsg(id: string) {
         const message = await bot.getMessage(Number(id))
@@ -789,14 +841,34 @@ const adapter: typeof oicqAdapter = {
             retcode: 0,
         }
     },
-    async handleRequest(type: 'friend' | 'group', flag: string, accept: boolean = true) {
-        switch (type) {
-            case 'friend':
-                await bot.setFriendAddRequest(flag, accept)
-                break
-            case 'group':
-                await bot.setGroupAddRequest(flag, accept)
-                break
+    async handleRequest(
+        type: 'friend' | 'group',
+        flag: string,
+        accept: boolean = true,
+        cb?: (res: { ok: boolean; error?: string }) => void,
+    ) {
+        const ack = typeof cb === 'function' ? cb : undefined
+        try {
+            switch (type) {
+                case 'friend':
+                    await bot.setFriendAddRequest(flag, accept)
+                    break
+                case 'group':
+                    await bot.setGroupAddRequest(flag, accept)
+                    break
+                default: {
+                    const errMsg = `未知请求类型: ${type}`
+                    clients.messageError(`处理验证请求失败：${errMsg}`)
+                    ack?.({ ok: false, error: errMsg })
+                    return null
+                }
+            }
+            ack?.({ ok: true })
+        } catch (e: any) {
+            const errMsg = String(e?.message || e)
+            console.error('handleRequest error:', type, flag, accept, e)
+            clients.messageError(`处理验证请求失败：${errMsg}`)
+            ack?.({ ok: false, error: errMsg })
         }
         return null
     },
@@ -978,6 +1050,9 @@ const adapter: typeof oicqAdapter = {
             })
         }
         if (content) {
+            content = convertLegacyIcalinguaAt(content, (index, replacedLength, replacementLength) => {
+                shiftMediaOrdersAfterTextReplacement(media, index, replacedLength, replacementLength)
+            })
             // 转换 @ 标记
             let icalinguaAt = findIcalinguaAtMarkup(content)
             while (icalinguaAt) {
@@ -1296,9 +1371,9 @@ const adapter: typeof oicqAdapter = {
             await bot.sendGroupForwardMessage(-target, nodes)
         }
     },
-    setGroupBan(gin: number, uin: number, duration?: number): any {
-        if (uin === 0) bot.setGroupWholeBan(gin, duration > 0)
-        else bot.setGroupBan(gin, uin, duration)
+    setGroupBan(gin: number, memberUin: number, duration = 0) {
+        if (memberUin === 0) bot.setGroupWholeBan(gin, duration > 0)
+        else bot.setGroupBan(gin, memberUin, duration)
     },
     setGroupAnonymousBan(gin: number, flag: string, duration?: number): any {
         bot.setGroupAnonymousBan(gin, flag, duration)
@@ -1309,16 +1384,153 @@ const adapter: typeof oicqAdapter = {
     setFriendRemark(uin: number, remark: string): any {
         bot.setFriendRemark(uin, remark)
     },
-    setGroupKick(gin: number, uin: number): any {
-        bot.setGroupKick(gin, uin)
+    setGroupKick(gin: number, memberUin: number, rejectAddRequest = false) {
+        bot.setGroupKick(gin, memberUin, rejectAddRequest)
     },
-    setGroupLeave(gin: number): any {
-        bot.setGroupLeave(gin)
+    setGroupLeave(gin: number, isDismiss = false) {
+        bot.setGroupLeave(gin, isDismiss)
+    },
+    async setGroupCard(
+        gin: number,
+        memberUin: number,
+        card: string,
+        resolve: (result: { ok: boolean; error?: string }) => void,
+    ) {
+        try {
+            await bot.setGroupCard(gin, memberUin, typeof card === 'string' ? card : '')
+            resolve({ ok: true })
+        } catch (error) {
+            resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    },
+    async setGroupAdmin(
+        gin: number,
+        memberUin: number,
+        enable: boolean,
+        resolve: (result: { ok: boolean; error?: string }) => void,
+    ) {
+        try {
+            await bot.setGroupAdmin(gin, memberUin, Boolean(enable))
+            resolve({ ok: true })
+        } catch (error) {
+            resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    },
+    async setGroupSpecialTitle(
+        gin: number,
+        memberUin: number,
+        title: string,
+        duration = -1,
+        resolve: (result: { ok: boolean; error?: string }) => void,
+    ) {
+        try {
+            await bot.setGroupSpecialTitle(gin, memberUin, typeof title === 'string' ? title : '', duration)
+            resolve({ ok: true })
+        } catch (error) {
+            resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    },
+    async setGroupName(gin: number, name: string, resolve: (result: { ok: boolean; error?: string }) => void) {
+        const clean = typeof name === 'string' ? name.trim() : ''
+        if (!clean) {
+            resolve({ ok: false, error: '群名称不能为空' })
+            return
+        }
+        try {
+            await bot.setGroupName(gin, clean)
+            resolve({ ok: true })
+        } catch (error) {
+            resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    },
+    async setGroupEssence(
+        _gin: number,
+        messageId: string,
+        isSet: boolean,
+        msgSeq: number,
+        _msgRandom: number,
+        resolve: (result: { ok: boolean; error?: string }) => void,
+    ) {
+        try {
+            const parsedId = Number(messageId)
+            const msgId =
+                Number.isFinite(parsedId) && parsedId !== 0
+                    ? Math.trunc(parsedId)
+                    : typeof msgSeq === 'number' && Number.isFinite(msgSeq) && msgSeq > 0
+                      ? Math.trunc(msgSeq)
+                      : NaN
+            if (!Number.isFinite(msgId)) {
+                resolve({ ok: false, error: '无法解析消息 ID' })
+                return
+            }
+            if (isSet) {
+                await bot.setEssenceMsg(msgId)
+            } else {
+                await bot.deleteEssenceMsg(msgId)
+            }
+            resolve({ ok: true })
+        } catch (error) {
+            resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    },
+    async getGroupEssenceMessages(
+        gin: number,
+        _pageIndex = 0,
+        _pageSize = 20,
+        resolve: (result: { ok: boolean; messages?: any[]; isEnd?: boolean; error?: string }) => void,
+    ) {
+        try {
+            const list = await bot.getEssenceMsgList(Math.abs(gin))
+            resolve({
+                ok: true,
+                messages: Array.isArray(list) ? list : [],
+                isEnd: true,
+            })
+        } catch (error) {
+            resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    },
+    async getGroupHonorInfo(
+        gin: number,
+        type = 'all',
+        resolve: (result: { ok: boolean; data?: any; error?: string }) => void,
+    ) {
+        try {
+            const data = await bot.getGroupHonorInfo(Math.abs(gin), type || 'all')
+            resolve({ ok: true, data })
+        } catch (error) {
+            resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
     },
     async getFriend(uin: number, resolve: (friend: FriendInfo) => any) {
         const list = await bot.getFriendList()
         const friend = list.find((f) => f.user_id === uin)
         resolve(friend && { ...friend, age: 0, sex: 'unknown' })
+    },
+    async getUserProfile(uin: number, resolve: (profile: any) => any) {
+        try {
+            const [stranger, list] = await Promise.all([
+                bot.getStrangerInfo(uin, true).catch(() => null),
+                bot.getFriendList().catch(() => []),
+            ])
+            const friend = list.find((f) => f.user_id === uin)
+            resolve({
+                user_id: uin,
+                nickname: cleanProfileText(stranger?.nickname) || cleanProfileText(friend?.nickname),
+                remark: cleanProfileText(friend?.remark) || cleanProfileText(stranger?.remark),
+                sex: cleanProfileText(stranger?.sex),
+                age: Number(stranger?.age) > 0 ? Number(stranger?.age) : 0,
+                birthday: '',
+                area: '',
+                signature:
+                    cleanProfileText(stranger?.sign) ||
+                    cleanProfileText(stranger?.longNick) ||
+                    cleanProfileText(stranger?.personal_note),
+                isFriend: Boolean(friend),
+            })
+        } catch {
+            resolve(null)
+        }
     },
     async getGroup(gin: number, resolve: (group: GroupInfo) => any) {
         const it = await bot.getGroupInfo(gin)
@@ -1344,12 +1556,10 @@ const adapter: typeof oicqAdapter = {
         const history = await adapter.getMsg(id)
         if (history.error) {
             console.log(history.error)
-            if (history.error.message !== 'msg not exists') clients.messageError('错误：' + history.error.message)
             resolve('error')
             return
         }
         const data = history.data
-        console.log(data)
         if (data) {
             const message: Message = {
                 senderId: data.sender.user_id,
@@ -1483,11 +1693,7 @@ const adapter: typeof oicqAdapter = {
     ) {
         const initialPage = !options?.before && !options?.after
         if (initialPage) {
-            storage.updateRoom(roomId, {
-                unreadCount: 0,
-                at: false,
-                atMessageId: null,
-            })
+            void clients.clearRoomUnread(storage, roomId).catch(console.error)
             if (roomId < 0) {
                 const gid = -roomId
                 const group = await bot.getGroupInfo(gid)
@@ -1501,8 +1707,9 @@ const adapter: typeof oicqAdapter = {
             }
         }
         const messages = (await storage.fetchMessages(roomId, options || {}, 20)) || []
-        if (messages.length && initialPage && typeof messages[messages.length - 1]._id === 'string')
-            adapter.reportRead(<string>messages[messages.length - 1]._id)
+        if (messages.length && initialPage) {
+            void reportLatestMessageRead(roomId, messages).catch(console.error)
+        }
         for (const message of messages) {
             if (message.file?.url) {
                 message.file.url = replaceRkey(message.file?.url)
@@ -1522,12 +1729,12 @@ const adapter: typeof oicqAdapter = {
     },
     async fetchImageMessages(
         roomId: number,
-        offset: number,
+        pagination: MessagePagination,
         endTime: number | undefined,
         client: Socket,
         callback: (arg0: Message[]) => void,
     ) {
-        const messages = (await storage.fetchImageMessages(roomId, offset, 30, endTime)) || []
+        const messages = (await storage.fetchImageMessages(roomId, pagination, 30, endTime)) || []
         for (const message of messages) {
             if (message.file?.url) {
                 message.file.url = replaceRkey(message.file?.url)
@@ -1571,8 +1778,12 @@ const adapter: typeof oicqAdapter = {
             if (!room) return callback(0)
             const unreadCount = await storage.countUnreadMessagesFrom(roomId, messageId)
             if (!unreadCount) return callback(0)
-            await storage.updateRoom(roomId, { unreadCount, at: false, atMessageId: null })
-            callback(unreadCount)
+            const updated = await clients.updateRoomSettings(storage, roomId, {
+                unreadCount,
+                at: false,
+                atMessageId: null,
+            })
+            callback(updated?.unreadCount || 0)
         } catch (error) {
             console.error('Failed to mark message unread', error)
             callback(0)
@@ -1588,11 +1799,13 @@ const adapter: typeof oicqAdapter = {
     async fetchMessagesBySender(
         roomId: number,
         senderId: number,
-        offset: number,
+        pagination: MessagePagination,
+        snapshotTime: number | undefined,
         client: Socket,
         callback: (arg0: Message[]) => void,
     ) {
-        const messages = (await storage.fetchMessagesBySender(roomId, String(senderId), offset, 20)) || []
+        const messages =
+            (await storage.fetchMessagesBySender(roomId, String(senderId), pagination, 20, snapshotTime)) || []
         for (const message of messages) {
             if (message.file?.url) {
                 message.file.url = replaceRkey(message.file?.url)
@@ -1610,7 +1823,7 @@ const adapter: typeof oicqAdapter = {
     async searchMessages(
         roomId: number,
         keyword: string,
-        offset: number,
+        pagination: MessageSearchPagination,
         senderId: number | undefined,
         startTime: number | undefined,
         endTime: number | undefined,
@@ -1621,7 +1834,7 @@ const adapter: typeof oicqAdapter = {
             (await storage.searchMessages(
                 roomId,
                 keyword,
-                offset,
+                pagination,
                 20,
                 senderId === undefined ? undefined : String(senderId),
                 startTime,
@@ -1644,12 +1857,24 @@ const adapter: typeof oicqAdapter = {
     addRoom(room: Room) {
         return storage.addRoom(room)
     },
-    addChatGroup(chatGroup: ChatGroup) {
-        return storage.addChatGroup(chatGroup)
+    async addChatGroup(chatGroup: ChatGroup) {
+        await storage.addChatGroup(chatGroup)
+        await clients.refreshChatGroups(storage)
     },
     async setRoomPriority(roomId: number, priority: 1 | 2 | 3 | 4 | 5) {
-        await storage.updateRoom(roomId, { priority })
-        clients.setAllRooms(await storage.getAllRooms())
+        const room = await storage.getRoom(roomId)
+        const notifyMode = priorityToNotifyMode(priority, room?.notifyMode)
+        await clients.updateRoomSettings(storage, roomId, { priority, notifyMode })
+    },
+    async setRoomNotifyMode(roomId: number, notifyMode: RoomNotifyMode) {
+        const isGroup = roomId < 0
+        const normalized = normalizeNotifyMode(notifyMode, isGroup)
+        if (!normalized) return
+        const priority = notifyModeToPriority(normalized, isGroup)
+        await clients.updateRoomSettings(storage, roomId, { notifyMode: normalized, priority })
+    },
+    async syncNotificationSettings(resolve: (result: { ok: boolean; syncedGroups: number; error?: string }) => void) {
+        resolve({ ok: false, syncedGroups: 0, error: '当前协议适配器暂不支持同步 QQ 通知设置' })
     },
     async setRoomAutoDownload(roomId: number, autoDownload: boolean) {
         await storage.updateRoom(roomId, { autoDownload })
@@ -1658,8 +1883,7 @@ const adapter: typeof oicqAdapter = {
         await storage.updateRoom(roomId, { downloadPath })
     },
     async pinRoom(roomId: number, pin: boolean) {
-        await storage.updateRoom(roomId, { index: pin ? 1 : 0 })
-        clients.setAllRooms(await storage.getAllRooms())
+        await clients.updateRoomSettings(storage, roomId, { index: pin ? 1 : 0 })
     },
     async ignoreChat(data: IgnoreChatInfo) {
         await storage.addIgnoredChat(data)
@@ -1667,14 +1891,17 @@ const adapter: typeof oicqAdapter = {
     },
     async removeChat(roomId: number) {
         await storage.removeRoom(roomId)
-        clients.setAllRooms(await storage.getAllRooms())
+        await clients.refreshRooms(storage)
     },
     async removeChatGroup(name: string) {
         await storage.removeChatGroup(name)
-        clients.setAllChatGroups(await storage.getAllChatGroups())
+        await clients.refreshChatGroups(storage)
     },
     async hideMessage(roomId: number, messageId: string) {
         await storage.updateMessage(roomId, messageId, { hide: true, reveal: false })
+    },
+    async removeMessages(roomId: number, messageIds: (string | number)[]) {
+        return removeMessagesFromStorage(storage, roomId, messageIds)
     },
     async revealMessage(roomId: number, messageId: string | number) {
         await storage.updateMessage(roomId, messageId, { hide: false, reveal: true })
@@ -1690,12 +1917,15 @@ const adapter: typeof oicqAdapter = {
     removeIgnoredChat(roomId: number): any {
         return storage.removeIgnoredChat(roomId)
     },
-    updateRoom(roomId: number, room: object) {
-        if (!storage) return
-        return storage.updateRoom(roomId, room)
+    updateRoom(roomId: number, room: Partial<Room>) {
+        if (room?.unreadCount === 0 && room.at === false && room.atMessageId === null) {
+            void reportLatestMessageRead(roomId).catch(console.error)
+        }
+        return clients.applyRoomUpdate(storage, roomId, room)
     },
-    updateChatGroup(name: string, chatGroup: ChatGroup) {
-        return storage.updateChatGroup(name, chatGroup)
+    async updateChatGroup(name: string, chatGroup: ChatGroup) {
+        await storage.updateChatGroup(name, chatGroup)
+        await clients.refreshChatGroups(storage)
     },
     updateMessage(roomId: number, messageId: string, message: object) {
         return storage.updateMessage(roomId, messageId, message)
@@ -1786,6 +2016,7 @@ const adapter: typeof oicqAdapter = {
 
     // 未支持动作
     disabledFeatures: ['IdLogin', 'OnlineStatus'],
+    supportsNotificationSync: false,
     async sendPacket(type: string, cmd: string, body: any, cb) {
         cb()
     },
@@ -1798,11 +2029,95 @@ const adapter: typeof oicqAdapter = {
     setOnlineStatus(status: number) {
         return null
     },
+    async setMessageReaction() {
+        throw new Error('当前适配器不支持表情回应')
+    },
+    async flashTransferRequest() {
+        return { ok: false, error: '当前适配器不支持 QQ 闪传，请使用 oicq' }
+    },
+
+    async searchEmoticons() {
+        throw new Error('当前 Bridge 适配器不支持表情搜索')
+    },
+    async favoritesRequest(_request: FavoriteRequest): Promise<FavoriteResponse> {
+        return { ok: false, error: '当前上游协议不支持 QQ 收藏管理，请使用 oicq 模式' }
+    },
     async getLoginDevices(cb) {
         cb([])
     },
     async deleteLoginDevice(flag: string) {
         return null
+    },
+    async getSelfProfile(resolve: (result: SelfProfileResponse) => void) {
+        try {
+            let info: Awaited<ReturnType<typeof bot.getStrangerInfo>> | null = null
+            try {
+                info = await bot.getStrangerInfo(uin, true)
+            } catch {
+                info = null
+            }
+            const loginInfo = info ? null : await bot.getLoginInfo().catch(() => null)
+            resolve({
+                ok: true,
+                profile: {
+                    uin,
+                    nickname: info?.nickname || loginInfo?.nickname || nickname || '',
+                    signature: info?.longNick || info?.sign || info?.personal_note || '',
+                },
+            })
+        } catch (error) {
+            resolve({
+                ok: false,
+                error: error instanceof Error ? error.message : String(error),
+            })
+        }
+    },
+    async setSelfNickname(newNick: string, resolve: (result: SelfProfileActionResult) => void) {
+        const clean = typeof newNick === 'string' ? newNick.trim() : ''
+        if (!clean) {
+            resolve({ ok: false, error: '昵称不能为空' })
+            return
+        }
+        try {
+            await bot.setQqProfile({ nickname: clean })
+            nickname = clean
+            sendOnlineState()
+            resolve({ ok: true })
+        } catch (error) {
+            resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    },
+    async setSelfSignature(signature: string, resolve: (result: SelfProfileActionResult) => void) {
+        try {
+            const payload: {
+                nickname?: string
+                personal_note?: string
+            } = {
+                personal_note: typeof signature === 'string' ? signature : '',
+            }
+            if (nickname) payload.nickname = nickname
+            await bot.setQqProfile(payload)
+            resolve({ ok: true })
+        } catch (error) {
+            resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    },
+    async setSelfAvatar(file: Buffer | string, resolve: (result: SelfProfileActionResult) => void) {
+        try {
+            let uri: string
+            if (Buffer.isBuffer(file)) {
+                uri = `base64://${file.toString('base64')}`
+            } else if (/^(https?:|file:|base64:)\/\//i.test(file)) {
+                uri = file
+            } else {
+                const buf = await fsP.readFile(file)
+                uri = `base64://${buf.toString('base64')}`
+            }
+            await bot.setQqAvatar(uri)
+            resolve({ ok: true })
+        } catch (error) {
+            resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
     },
 
     // 没必要实现的动作
